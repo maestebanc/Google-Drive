@@ -115,7 +115,7 @@ class AddAccountDialog(Adw.Window):
 
         self.row_preview = Adw.ActionRow(
             title="Carpeta de montaje",
-            subtitle=f"{HOME}/Google Drive (<correo de la cuenta>)",
+            subtitle=GLib.markup_escape_text(f"{HOME}/Google Drive (correo de la cuenta)"),
         )
         self.row_preview.add_prefix(Gtk.Image.new_from_icon_name("folder-symbolic"))
         grp.add(self.row_preview)
@@ -150,8 +150,8 @@ class AddAccountDialog(Adw.Window):
 
     def _update_preview(self, _entry: Adw.EntryRow) -> None:
         alias = self.entry_alias.get_text().strip()
-        suffix = alias if alias else "<correo de la cuenta>"
-        self.row_preview.set_subtitle(f"{HOME}/Google Drive ({suffix})")
+        suffix = alias if alias else "correo de la cuenta"
+        self.row_preview.set_subtitle(GLib.markup_escape_text(f"{HOME}/Google Drive ({suffix})"))
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         alias = self.entry_alias.get_text().strip()
@@ -194,7 +194,6 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.app_ref = app
         self.set_default_size(800, 660)
         self.set_size_request(560, 480)
-        self.set_hide_on_close(True)
         self.set_icon_name("io.github.maec.GoogleDriveLinux")
 
         self._install_css()

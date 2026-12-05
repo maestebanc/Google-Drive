@@ -198,12 +198,20 @@ class GDriveApplication(Adw.Application):
 
     def present_main_window(self, open_add_dialog: bool = False) -> None:
         if self.window is None:
-            self.window = GDriveWindow(self)
-        self.window.sync_settings_inputs()
-        self.window.refresh_all()
+            win = GDriveWindow(self)
+            win.connect("close-request", self._on_window_close_request)
+            self.window = win
+        else:
+            self.window.sync_settings_inputs()
+            self.window.refresh_all()
         self.window.present()
-        if open_add_dialog:
+        if open_add_dialog and self.window:
             self.window.open_add_account_dialog()
+
+    def _on_window_close_request(self, win: GDriveWindow) -> bool:
+        self.window = None
+        win.destroy()
+        return True
 
     def _periodic_tick(self) -> bool:
         self.write_unified_runtime_state()

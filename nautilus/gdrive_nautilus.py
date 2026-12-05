@@ -19,7 +19,8 @@ for _ver in ("4.1", "4.0"):
     except ValueError:
         pass
 
-from gi.repository import GLib, GObject, Nautilus
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, GObject, Nautilus
 
 HOME = Path.home()
 STATE_FILE = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "gdrive-desktop" / "runtime_state.json"
@@ -93,6 +94,39 @@ def _send_daemon_cmd_async(payload: dict[str, Any], files_to_refresh: list[Any] 
                 return False
 
             GLib.idle_add(_inv)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _open_web_focused_from_nautilus(path: str) -> None:
+    """Resuelve el enlace remoto y lo abre desde el propio proceso enfocado de Nautilus en Wayland."""
+    def _worker() -> None:
+        url = "https://drive.google.com/drive/my-drive"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(12.0)
+                s.connect(str(SOCK_PATH))
+                s.sendall((json.dumps({"cmd": "resolve_web_url", "path": path}, ensure_ascii=False) + "\n").encode("utf-8"))
+                raw = s.recv(65536).decode("utf-8", errors="replace").strip()
+                if raw:
+                    resp = json.loads(raw)
+                    if resp.get("ok") and resp.get("url"):
+                        url = resp["url"]
+        except Exception:
+            pass
+
+        def _launch_on_ui() -> bool:
+            display = Gdk.Display.get_default()
+            ctx = display.get_app_launch_context() if display else None
+            if ctx:
+                ctx.set_timestamp(Gdk.CURRENT_TIME)
+            try:
+                Gio.AppInfo.launch_default_for_uri(url, ctx)
+            except Exception:
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return False
+
+        GLib.idle_add(_launch_on_ui)
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -315,7 +349,7 @@ class GoogleDriveNautilusExtension(
                 )
                 it_web.connect(
                     "activate",
-                    lambda _m, p=single: _send_daemon_cmd_async({"cmd": "open_web", "path": p}),
+                    lambda _m, p=single: _open_web_focused_from_nautilus(p),
                 )
                 submenu.append_item(it_web)
 
@@ -385,7 +419,7 @@ class GoogleDriveNautilusExtension(
             "Abrir en el navegador",
             "web-browser-symbolic",
         )
-        it_web.connect("activate", lambda _m, path=np: _send_daemon_cmd_async({"cmd": "open_web", "path": path}))
+        it_web.connect("activate", lambda _m, path=np: _open_web_focused_from_nautilus(path))
         submenu.append_item(it_web)
 
         it_add = Nautilus.MenuItem.new(

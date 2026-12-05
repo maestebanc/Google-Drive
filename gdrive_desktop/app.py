@@ -20,7 +20,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Adw, Gdk, Gio, GLib
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from .cache_manager import CacheManager
 from .config import (
@@ -417,12 +417,51 @@ class GDriveApplication(Adw.Application):
     # Acciones globales y por cuenta
     # ------------------------------------------------------------------
 
+    def _launch_with_window_focus(self, uri: str, parent_win: Gtk.Window | None) -> None:
+        display = parent_win.get_display() if parent_win else Gdk.Display.get_default()
+        ctx = display.get_app_launch_context() if display else None
+        if ctx:
+            ctx.set_timestamp(Gdk.CURRENT_TIME)
+        try:
+            Gio.AppInfo.launch_default_for_uri(uri, ctx)
+        except Exception:
+            subprocess.Popen(["xdg-open", uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def open_uri(self, uri: str) -> None:
         def _launch() -> bool:
-            try:
-                Gio.AppInfo.launch_default_for_uri(uri, None)
-            except Exception:
-                subprocess.Popen(["xdg-open", uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # 1. Si nuestra ventana o diálogo ya tiene el foco en Wayland, transferir el token directamente
+            active_win = self.get_active_window()
+            if active_win is None and self.window and self.window.get_visible():
+                active_win = self.window
+
+            if active_win is not None and active_win.is_active():
+                self._launch_with_window_focus(uri, active_win)
+                return False
+
+            # 2. Si se invocó desde la bandeja superior sin ventana activa, crear una ventana puente 1x1
+            #    para adquirir foco real de Wayland y emitir un XDG_ACTIVATION_TOKEN válido hacia Chrome/Nautilus
+            bridge = Gtk.Window(application=self)
+            bridge.set_default_size(1, 1)
+            bridge.set_decorated(False)
+            bridge.set_resizable(False)
+            fired = False
+
+            def _fire_once() -> bool:
+                nonlocal fired
+                if fired:
+                    return False
+                fired = True
+                self._launch_with_window_focus(uri, bridge)
+                GLib.timeout_add(180, lambda: (bridge.destroy(), False)[1])
+                return False
+
+            def _on_active_notify(w: Gtk.Window, _pspec: Any) -> None:
+                if w.is_active():
+                    _fire_once()
+
+            bridge.connect("notify::is-active", _on_active_notify)
+            bridge.present()
+            GLib.timeout_add(160, _fire_once)
             return False
 
         GLib.idle_add(_launch)
@@ -639,7 +678,7 @@ class GDriveApplication(Adw.Application):
             self.send_desktop_notification("☁️ Espacio local", summary)
             return {"ok": all_ok, "message": summary}
 
-        if cmd == "open_web":
+        if cmd in ("open_web", "resolve_web_url"):
             raw_path = req.get("path", "")
             slot = self.find_slot_for_path(raw_path) or self.get_slot(req_acc)
             if not slot:
@@ -651,7 +690,8 @@ class GDriveApplication(Adw.Application):
                     if slot.engine.state in (STATE_MOUNTED, STATE_SYNCING)
                     else "https://drive.google.com/drive/my-drive"
                 )
-                self.open_uri(url)
+                if cmd == "open_web":
+                    self.open_uri(url)
                 return {"ok": True, "url": url}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}

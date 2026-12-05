@@ -1,4 +1,4 @@
-"""Extensión Nautilus 4.1 para Google Drive para Linux (emblemas, columna y menú contextual)."""
+"""Extensión Nautilus 4.1 multicuenta para Google Drive para Linux."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ for _ver in ("4.1", "4.0"):
     except ValueError:
         pass
 
-from gi.repository import Gio, GLib, GObject, Nautilus
+from gi.repository import GLib, GObject, Nautilus
 
 HOME = Path.home()
 STATE_FILE = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "gdrive-desktop" / "runtime_state.json"
@@ -33,21 +33,32 @@ class _RuntimeStateCache:
 
     def __init__(self) -> None:
         self._mtime_ns: int = -1
-        self._data: dict[str, Any] = {"mount_dir": DEFAULT_MOUNT_DIR}
+        self._mounts: list[dict[str, Any]] = [{"mount_dir": DEFAULT_MOUNT_DIR, "account_id": "gdrive", "label": "Principal"}]
 
-    def get(self) -> dict[str, Any]:
+    def get_mounts(self) -> list[dict[str, Any]]:
         try:
             st = STATE_FILE.stat()
             if st.st_mtime_ns != self._mtime_ns:
                 raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    self._data = raw
+                    mounts = raw.get("mounts")
+                    if isinstance(mounts, list) and mounts:
+                        self._mounts = sorted(
+                            mounts, key=lambda m: len(m.get("mount_dir", "")), reverse=True
+                        )
+                    elif raw.get("mount_dir"):
+                        self._mounts = [raw]
                     self._mtime_ns = st.st_mtime_ns
-        except OSError:
-            pass
         except Exception:
             pass
-        return self._data
+        return self._mounts
+
+    def match_path(self, norm_path: str) -> dict[str, Any] | None:
+        for m in self.get_mounts():
+            md = os.path.normpath(m.get("mount_dir") or DEFAULT_MOUNT_DIR)
+            if norm_path == md or norm_path.startswith(md + os.sep):
+                return m
+        return None
 
 
 _STATE_CACHE = _RuntimeStateCache()
@@ -64,8 +75,12 @@ def _send_daemon_cmd_async(payload: dict[str, Any], files_to_refresh: list[Any] 
                 s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
                 s.recv(65536)
         except OSError:
-            if payload.get("cmd") in ("open_ui", "reconnect") and CLI_BIN.is_file():
-                args = [str(CLI_BIN), "--reconnect"] if payload.get("cmd") == "reconnect" else [str(CLI_BIN)]
+            if payload.get("cmd") in ("open_ui", "reconnect", "add_account") and CLI_BIN.is_file():
+                args = [str(CLI_BIN)]
+                if payload.get("cmd") == "reconnect":
+                    args.append("--reconnect")
+                elif payload.get("cmd") == "add_account":
+                    args.append("--add-account")
                 subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         if files_to_refresh:
@@ -83,7 +98,6 @@ def _send_daemon_cmd_async(payload: dict[str, Any], files_to_refresh: list[Any] 
 
 
 def _inspect_local_vfs_meta(meta_dir: str, rel_path: str) -> tuple[str, str]:
-    """Devuelve `(emblem_name, status_label)` leyendo únicamente el JSON local de `vfsMeta`."""
     if not meta_dir:
         return ("emblem-gdrive-cloud", "Solo en la nube")
     meta_file = os.path.join(meta_dir, rel_path)
@@ -111,7 +125,7 @@ class GoogleDriveNautilusExtension(
     Nautilus.InfoProvider,
     Nautilus.ColumnProvider,
 ):
-    """Integra emblemas, columna de estado y submenú Google Drive en Nautilus."""
+    """Integra emblemas, columna de estado y submenú Google Drive en todas las cuentas montadas."""
 
     def get_columns(self) -> list[Nautilus.Column]:
         return [
@@ -133,12 +147,15 @@ class GoogleDriveNautilusExtension(
         if not path:
             return
 
-        st = _STATE_CACHE.get()
-        mount_dir = os.path.normpath(st.get("mount_dir") or DEFAULT_MOUNT_DIR)
         norm_path = os.path.normpath(path)
-        daemon_state = st.get("state", "")
+        mnt = _STATE_CACHE.match_path(norm_path)
+        if not mnt:
+            return
 
-        # Emblema en la propia carpeta raíz ~/Google Drive vista desde ~
+        mount_dir = os.path.normpath(mnt.get("mount_dir") or DEFAULT_MOUNT_DIR)
+        daemon_state = mnt.get("state", "")
+
+        # Emblema en la carpeta raíz de cualquiera de las cuentas vista desde ~
         if norm_path == mount_dir:
             if daemon_state in ("AUTH_REQUIRED", "ERROR"):
                 file.add_emblem("emblem-gdrive-error")
@@ -151,23 +168,18 @@ class GoogleDriveNautilusExtension(
                 file.add_string_attribute("gdrive_status", "Conectado")
             return
 
-        if not norm_path.startswith(mount_dir + os.sep):
-            return
-
         rel = norm_path[len(mount_dir) + 1 :]
-        transferring: list[str] = st.get("transferring") or []
-        queued: list[str] = st.get("queued") or []
-        hydrating: list[str] = st.get("hydrating") or []
-        pinned: dict[str, bool] = st.get("pinned") or {}
+        transferring: list[str] = mnt.get("transferring") or []
+        queued: list[str] = mnt.get("queued") or []
+        hydrating: list[str] = mnt.get("hydrating") or []
+        pinned: dict[str, bool] = mnt.get("pinned") or {}
 
-        # 1. ¿Está sincronizándose o hidratándose ahora mismo?
         for active in (*transferring, *queued, *hydrating):
             if rel == active or rel.startswith(active + "/") or active.startswith(rel + "/"):
                 file.add_emblem("emblem-gdrive-syncing")
                 file.add_string_attribute("gdrive_status", "Sincronizando…")
                 return
 
-        # 2. ¿Está fijado como "Disponible sin conexión" (él o una carpeta padre)?
         matched_pin: str | None = None
         if rel in pinned:
             matched_pin = rel
@@ -187,27 +199,24 @@ class GoogleDriveNautilusExtension(
                 file.add_string_attribute("gdrive_status", "Pendiente sin conexión…")
             return
 
-        # 3. Archivos normales: inspeccionar `vfsMeta` en SSD local (0 llamadas a FUSE)
         if not file.is_directory():
-            emblem, label = _inspect_local_vfs_meta(st.get("vfs_meta_dir", ""), rel)
+            emblem, label = _inspect_local_vfs_meta(mnt.get("vfs_meta_dir", ""), rel)
             file.add_emblem(emblem)
             file.add_string_attribute("gdrive_status", label)
         else:
             file.add_string_attribute("gdrive_status", "En la nube")
 
     # ------------------------------------------------------------------
-    # Menús contextuales (clic derecho sobre archivos/carpetas o fondo)
+    # Menús contextuales multicuenta
     # ------------------------------------------------------------------
 
     def get_file_items(self, files: list[Nautilus.FileInfo]) -> list[Nautilus.MenuItem]:
         if not files:
             return []
 
-        st = _STATE_CACHE.get()
-        mount_dir = os.path.normpath(st.get("mount_dir") or DEFAULT_MOUNT_DIR)
-
         valid_paths: list[str] = []
         valid_files: list[Nautilus.FileInfo] = []
+        matched_mount: dict[str, Any] | None = None
         is_root_only = False
 
         for f in files:
@@ -217,34 +226,42 @@ class GoogleDriveNautilusExtension(
             if not p:
                 return []
             np = os.path.normpath(p)
-            if np == mount_dir:
-                is_root_only = True
-                valid_paths.append(np)
-                valid_files.append(f)
-            elif np.startswith(mount_dir + os.sep):
-                valid_paths.append(np)
-                valid_files.append(f)
-            else:
+            mnt = _STATE_CACHE.match_path(np)
+            if not mnt:
                 return []
+            if matched_mount is None:
+                matched_mount = mnt
+            md = os.path.normpath(mnt.get("mount_dir") or DEFAULT_MOUNT_DIR)
+            if np == md:
+                is_root_only = True
+            valid_paths.append(np)
+            valid_files.append(f)
+
+        assert matched_mount is not None
+        acc_id = matched_mount.get("account_id", "")
+        acc_label = matched_mount.get("label", "")
+        total_mounts = len(_STATE_CACHE.get_mounts())
+        menu_title = f"Google Drive ({acc_label})" if total_mounts > 1 and acc_label else "Google Drive"
 
         root_item = Nautilus.MenuItem.new(
             "GDriveNautilus::root_menu",
-            "Google Drive",
+            menu_title,
             "Opciones de Google Drive para Linux",
             "io.github.maec.GoogleDriveLinux",
         )
         submenu = Nautilus.Menu()
         root_item.set_submenu(submenu)
 
-        daemon_state = st.get("state", "")
-        if daemon_state == "AUTH_REQUIRED":
+        if matched_mount.get("state") == "AUTH_REQUIRED":
             it_reconn = Nautilus.MenuItem.new(
                 "GDriveNautilus::reconnect",
-                "🔑 Reconectar cuenta de Google…",
+                "🔑 Reconectar esta cuenta…",
                 "Renovar el token OAuth en el navegador",
                 "dialog-password-symbolic",
             )
-            it_reconn.connect("activate", lambda _m: _send_daemon_cmd_async({"cmd": "reconnect"}))
+            it_reconn.connect(
+                "activate", lambda _m, aid=acc_id: _send_daemon_cmd_async({"cmd": "reconnect", "account": aid})
+            )
             submenu.append_item(it_reconn)
 
         if not is_root_only:
@@ -304,11 +321,13 @@ class GoogleDriveNautilusExtension(
 
         it_panel = Nautilus.MenuItem.new(
             "GDriveNautilus::open_panel",
-            "🪟 Abrir panel de Google Drive",
+            "🪟 Abrir panel de esta cuenta",
             "Mostrar transferencias, cuota y preferencias",
             "preferences-system-symbolic",
         )
-        it_panel.connect("activate", lambda _m: _send_daemon_cmd_async({"cmd": "open_ui"}))
+        it_panel.connect(
+            "activate", lambda _m, aid=acc_id: _send_daemon_cmd_async({"cmd": "open_ui", "account": aid})
+        )
         submenu.append_item(it_panel)
 
         return [root_item]
@@ -320,29 +339,35 @@ class GoogleDriveNautilusExtension(
         if not p:
             return []
 
-        st = _STATE_CACHE.get()
-        mount_dir = os.path.normpath(st.get("mount_dir") or DEFAULT_MOUNT_DIR)
         np = os.path.normpath(p)
-        if np != mount_dir and not np.startswith(mount_dir + os.sep):
+        mnt = _STATE_CACHE.match_path(np)
+        if not mnt:
             return []
+
+        acc_id = mnt.get("account_id", "")
+        acc_label = mnt.get("label", "")
+        total_mounts = len(_STATE_CACHE.get_mounts())
+        menu_title = f"Google Drive ({acc_label})" if total_mounts > 1 and acc_label else "Google Drive"
 
         root_item = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_root",
-            "Google Drive",
+            menu_title,
             "Acciones de Google Drive en esta carpeta",
             "io.github.maec.GoogleDriveLinux",
         )
         submenu = Nautilus.Menu()
         root_item.set_submenu(submenu)
 
-        if st.get("state") == "AUTH_REQUIRED":
+        if mnt.get("state") == "AUTH_REQUIRED":
             it_reconn = Nautilus.MenuItem.new(
                 "GDriveNautilus::bg_reconnect",
-                "🔑 Reconectar cuenta de Google…",
+                "🔑 Reconectar esta cuenta…",
                 "Renovar el token OAuth en el navegador",
                 "dialog-password-symbolic",
             )
-            it_reconn.connect("activate", lambda _m: _send_daemon_cmd_async({"cmd": "reconnect"}))
+            it_reconn.connect(
+                "activate", lambda _m, aid=acc_id: _send_daemon_cmd_async({"cmd": "reconnect", "account": aid})
+            )
             submenu.append_item(it_reconn)
 
         it_refresh = Nautilus.MenuItem.new(
@@ -363,13 +388,24 @@ class GoogleDriveNautilusExtension(
         it_web.connect("activate", lambda _m, path=np: _send_daemon_cmd_async({"cmd": "open_web", "path": path}))
         submenu.append_item(it_web)
 
+        it_add = Nautilus.MenuItem.new(
+            "GDriveNautilus::bg_add_acc",
+            "➕ Añadir otra cuenta de Google…",
+            "Vincular una cuenta adicional en ~/Google Drive (Nombre)",
+            "list-add-symbolic",
+        )
+        it_add.connect("activate", lambda _m: _send_daemon_cmd_async({"cmd": "add_account"}))
+        submenu.append_item(it_add)
+
         it_panel = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_panel",
             "🪟 Abrir panel de Google Drive",
             "Mostrar el centro de control de Google Drive",
             "preferences-system-symbolic",
         )
-        it_panel.connect("activate", lambda _m: _send_daemon_cmd_async({"cmd": "open_ui"}))
+        it_panel.connect(
+            "activate", lambda _m, aid=acc_id: _send_daemon_cmd_async({"cmd": "open_ui", "account": aid})
+        )
         submenu.append_item(it_panel)
 
         return [root_item]

@@ -1,13 +1,19 @@
-"""Coordinador principal (Adw.Application) que integra motor, caché, IPC, bandeja y ventana."""
+"""Coordinador multicuenta (Adw.Application) que integra motores, cachés, IPC, bandeja y ventana."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import threading
-from typing import Any
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
 
 import gi
 
@@ -17,42 +23,148 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib
 
 from .cache_manager import CacheManager
-from .config import APP_ID, Settings, format_bytes, format_speed
+from .config import (
+    APP_ID,
+    HOME,
+    RUNTIME_STATE_FILE,
+    AccountConfig,
+    Settings,
+    atomic_write_json,
+    delete_rclone_remote,
+    ensure_nautilus_bookmark,
+    format_bytes,
+    format_speed,
+    get_shared_custom_oauth_credentials,
+    list_rclone_drive_remotes,
+    pins_file_for_account,
+    remove_nautilus_bookmark,
+    slugify_remote_name,
+    update_rclone_remote_keys,
+)
 from .ipc import IPCServer
-from .rclone_engine import RcloneEngine, STATE_MOUNTED, STATE_SYNCING
+from .rclone_engine import RcloneEngine, STATE_MOUNTED, STATE_SYNCING, run_rclone_oauth_flow
 from .tray import TrayController
 from .window import GDriveWindow
 
 
-class GDriveApplication(Adw.Application):
-    """Aplicación/Demonio único para Google Drive en Linux."""
+@dataclass
+class AccountSlot:
+    account: AccountConfig
+    engine: RcloneEngine
+    cache_manager: CacheManager
 
-    def __init__(self, start_hidden: bool = False, auto_reconnect: bool = False):
+
+def _fetch_profile_with_token_json(token_json: str) -> dict[str, str]:
+    try:
+        access_tok = json.loads(token_json).get("access_token", "")
+        if not access_tok:
+            return {}
+        req = urllib.request.Request(
+            "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)",
+            headers={"Authorization": f"Bearer {access_tok}"},
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            d = json.loads(resp.read().decode("utf-8", errors="replace"))
+        u = d.get("user") or {}
+        return {
+            "display_name": str(u.get("displayName") or "").strip(),
+            "email": str(u.get("emailAddress") or "").strip(),
+        }
+    except Exception:
+        return {}
+
+
+def _sanitize_folder_suffix(raw: str) -> str:
+    cleaned = re.sub(r"[/\\:\x00]", "-", raw).strip().strip(".")
+    return cleaned or "Secundaria"
+
+
+class GDriveApplication(Adw.Application):
+    """Aplicación/Demonio único multicuenta para Google Drive en Linux."""
+
+    def __init__(
+        self,
+        start_hidden: bool = False,
+        auto_reconnect: bool = False,
+        open_add_wizard: bool = False,
+    ):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.start_hidden = start_hidden
         self.auto_reconnect = auto_reconnect
+        self.open_add_wizard = open_add_wizard
 
         self.settings = Settings.load()
-        self.engine = RcloneEngine(
-            self.settings,
-            on_change=self._schedule_ui_refresh,
-            on_auth_alert=self._on_auth_alert_from_thread,
-            on_oauth_success=self._on_oauth_success_from_thread,
-        )
-        self.cache_manager = CacheManager(
-            self.settings,
-            self.engine,
-            on_change=self._schedule_ui_refresh,
-        )
+        self.slots: dict[str, AccountSlot] = {}
+        for acc in self.settings.accounts:
+            self._create_slot_for_account(acc)
+
         self.ipc_server = IPCServer(self._handle_ipc_request)
         self.tray: TrayController | None = None
         self.window: GDriveWindow | None = None
         self._refresh_pending = False
         self._held = False
 
+    def _create_slot_for_account(self, acc: AccountConfig) -> AccountSlot:
+        eng = RcloneEngine(
+            self.settings,
+            acc,
+            on_change=self._schedule_ui_refresh,
+            on_auth_alert=self._on_auth_alert_from_thread,
+            on_oauth_success=self._on_oauth_success_from_thread,
+        )
+        cm = CacheManager(
+            self.settings,
+            acc,
+            eng,
+            on_change=self._schedule_ui_refresh,
+        )
+        slot = AccountSlot(account=acc, engine=eng, cache_manager=cm)
+        self.slots[acc.id] = slot
+        bmark_label = "Google Drive" if acc.mount_dir.endswith("/Google Drive") else os.path.basename(acc.mount_dir)
+        ensure_nautilus_bookmark(acc.mount_dir, bmark_label)
+        return slot
+
+    def get_slot(self, account_id: str | None = None) -> AccountSlot | None:
+        if account_id:
+            if account_id in self.slots:
+                return self.slots[account_id]
+            for s in self.slots.values():
+                if s.account.label.lower() == account_id.lower() or s.account.email.lower() == account_id.lower():
+                    return s
+        active = self.slots.get(self.settings.active_account_id)
+        if active:
+            return active
+        return next(iter(self.slots.values()), None)
+
+    def get_active_slot(self) -> AccountSlot:
+        slot = self.get_slot()
+        assert slot is not None
+        return slot
+
+    def select_active_account(self, account_id: str) -> None:
+        if account_id in self.slots and self.settings.active_account_id != account_id:
+            self.settings.active_account_id = account_id
+            self.settings.save()
+            self._schedule_ui_refresh()
+
+    def find_slot_for_path(self, path: str) -> AccountSlot | None:
+        if not path:
+            return self.get_slot()
+        norm_p = os.path.normpath(path)
+        # Ordenar por longitud de ruta descendente por seguridad
+        ordered = sorted(self.slots.values(), key=lambda s: len(s.account.mount_dir), reverse=True)
+        for s in ordered:
+            norm_m = os.path.normpath(s.account.mount_dir)
+            if norm_p == norm_m or norm_p.startswith(norm_m + os.sep):
+                return s
+        return None
+
+    # ------------------------------------------------------------------
+    # Ciclo de vida GLib / Adw.Application
+    # ------------------------------------------------------------------
+
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
-        # Mantener el demonio vivo aunque se cierre la ventana principal
         self.hold()
         self._held = True
 
@@ -65,12 +177,13 @@ class GDriveApplication(Adw.Application):
         except Exception as exc:
             print(f"[app] No se pudo iniciar la bandeja: {exc}")
 
-        self.cache_manager.write_runtime_state()
+        self.write_unified_runtime_state()
         if self.settings.autostart_mount:
-            self.engine.start_mount()
-            self.cache_manager.enqueue_all_pinned()
+            for slot in self.slots.values():
+                if slot.account.enabled:
+                    slot.engine.start_mount()
+                    slot.cache_manager.enqueue_all_pinned()
 
-        # Refresco periódico suave de estado para Nautilus y UI
         GLib.timeout_add_seconds(2, self._periodic_tick)
 
         if self.auto_reconnect:
@@ -78,19 +191,22 @@ class GDriveApplication(Adw.Application):
 
     def do_activate(self) -> None:
         if self.start_hidden and self.window is None:
-            # Primera activación arrancando como --daemon: permanecer en segundo plano
             self.start_hidden = False
             return
-        self.present_main_window()
+        self.present_main_window(open_add_dialog=self.open_add_wizard)
+        self.open_add_wizard = False
 
-    def present_main_window(self) -> None:
+    def present_main_window(self, open_add_dialog: bool = False) -> None:
         if self.window is None:
             self.window = GDriveWindow(self)
+        self.window.sync_settings_inputs()
         self.window.refresh_all()
         self.window.present()
+        if open_add_dialog:
+            self.window.open_add_account_dialog()
 
     def _periodic_tick(self) -> bool:
-        self.cache_manager.write_runtime_state()
+        self.write_unified_runtime_state()
         if self.tray:
             self.tray.refresh()
         if self.window and self.window.get_visible():
@@ -104,7 +220,7 @@ class GDriveApplication(Adw.Application):
 
         def _do_refresh() -> bool:
             self._refresh_pending = False
-            self.cache_manager.write_runtime_state()
+            self.write_unified_runtime_state()
             if self.tray:
                 self.tray.refresh()
             if self.window and self.window.get_visible():
@@ -113,8 +229,184 @@ class GDriveApplication(Adw.Application):
 
         GLib.idle_add(_do_refresh)
 
+    def write_unified_runtime_state(self) -> None:
+        mounts = [s.cache_manager.build_mount_state_dict() for s in self.slots.values()]
+        primary = mounts[0] if mounts else {}
+        payload = {
+            "updated_at": time.time(),
+            "mounts": mounts,
+            # Claves de primer nivel por compatibilidad
+            "mount_dir": primary.get("mount_dir", str(HOME / "Google Drive")),
+            "state": primary.get("state", "STOPPED"),
+            "vfs_dir": primary.get("vfs_dir", ""),
+            "vfs_meta_dir": primary.get("vfs_meta_dir", ""),
+            "pinned": primary.get("pinned", {}),
+            "hydrating": primary.get("hydrating", []),
+            "transferring": primary.get("transferring", []),
+            "queued": primary.get("queued", []),
+        }
+        try:
+            atomic_write_json(RUNTIME_STATE_FILE, payload)
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
-    # Acciones globales reutilizadas por Bandeja, Ventana, IPC y Nautilus
+    # Alta y Baja de Cuentas (Opción A: ~/Google Drive (Nombre))
+    # ------------------------------------------------------------------
+
+    def start_add_account_flow(
+        self,
+        alias: str,
+        reuse_custom_client: bool,
+        on_complete: Callable[[bool, str], None],
+    ) -> Callable[[], None]:
+        """Inicia en segundo plano el flujo OAuth para añadir una nueva cuenta y devuelve función de cancelación."""
+        proc_holder: list[subprocess.Popen[str]] = []
+
+        def _cancel() -> None:
+            if proc_holder and proc_holder[0].poll() is None:
+                try:
+                    proc_holder[0].terminate()
+                except OSError:
+                    pass
+
+        def _worker() -> None:
+            cid, csec = ("", "")
+            if reuse_custom_client:
+                cid, csec = get_shared_custom_oauth_credentials(self.settings.rclone_config)
+
+            ok, result = run_rclone_oauth_flow(
+                rclone_bin=self.settings.rclone_bin,
+                client_id=cid,
+                client_secret=csec,
+                scope="drive",
+                on_auth_url=self.open_uri,
+                on_proc_created=lambda p: proc_holder.append(p),
+            )
+            if not ok:
+                on_complete(False, result)
+                return
+
+            prof = _fetch_profile_with_token_json(result)
+            email = prof.get("email", "")
+            disp_name = prof.get("display_name", "")
+
+            # Verificar si este correo ya estaba añadido
+            if email:
+                for existing_slot in self.slots.values():
+                    if existing_slot.account.email and existing_slot.account.email.lower() == email.lower():
+                        update_rclone_remote_keys(
+                            self.settings.rclone_config,
+                            existing_slot.account.remote_name,
+                            {"token": result},
+                        )
+                        existing_slot.engine.restart_mount()
+                        GLib.idle_add(self.select_active_account, existing_slot.account.id)
+                        on_complete(True, f"Sesión renovada para la cuenta existente ({email})")
+                        return
+
+            chosen_label = alias.strip() or (email.split("@")[0] if email else disp_name) or "Cuenta 2"
+            folder_tag = _sanitize_folder_suffix(alias.strip() or email or disp_name or chosen_label)
+
+            base_mount = HOME / f"Google Drive ({folder_tag})"
+            mount_candidate = base_mount
+            n = 2
+            existing_mounts = {os.path.normpath(a.mount_dir) for a in self.settings.accounts}
+            while os.path.normpath(str(mount_candidate)) in existing_mounts:
+                mount_candidate = HOME / f"Google Drive ({folder_tag} {n})"
+                n += 1
+
+            existing_remotes = set(list_rclone_drive_remotes(self.settings.rclone_config)) | set(self.slots.keys())
+            remote_name = slugify_remote_name(chosen_label, existing_remotes)
+
+            kv: dict[str, str] = {
+                "type": "drive",
+                "scope": "drive",
+                "token": result,
+            }
+            if cid and csec:
+                kv["client_id"] = cid
+                kv["client_secret"] = csec
+
+            update_rclone_remote_keys(self.settings.rclone_config, remote_name, kv)
+
+            new_acc = AccountConfig(
+                id=remote_name,
+                label=chosen_label,
+                remote_name=remote_name,
+                mount_dir=str(mount_candidate),
+                email=email,
+                display_name=disp_name,
+                vfs_cache_max_size="50G",
+                bwlimit="",
+                enabled=True,
+            )
+
+            def _register_on_main() -> bool:
+                self.settings.accounts.append(new_acc)
+                self.settings.active_account_id = new_acc.id
+                self.settings.save()
+                slot = self._create_slot_for_account(new_acc)
+                slot.engine.start_mount()
+                self._schedule_ui_refresh()
+                if self.window:
+                    self.window.sync_settings_inputs()
+                    self.window.refresh_all()
+                self.send_desktop_notification(
+                    "✓ Nueva cuenta añadida",
+                    f"«{new_acc.display_title}» montada en {new_acc.mount_dir}",
+                )
+                return False
+
+            GLib.idle_add(_register_on_main)
+            on_complete(True, f"Cuenta «{new_acc.display_title}» añadida en {mount_candidate.name}")
+
+        threading.Thread(target=_worker, name="add-account-oauth", daemon=True).start()
+        return _cancel
+
+    def remove_account(self, account_id: str) -> tuple[bool, str]:
+        if len(self.slots) <= 1:
+            return False, "No se puede eliminar la única cuenta configurada."
+        if account_id == "gdrive":
+            return False, "La cuenta principal original no se puede desvincular desde aquí."
+
+        slot = self.slots.get(account_id)
+        if not slot:
+            return False, "Cuenta no encontrada."
+
+        acc = slot.account
+        slot.cache_manager.shutdown()
+        slot.engine.shutdown()
+
+        del self.slots[account_id]
+        self.settings.accounts = [a for a in self.settings.accounts if a.id != account_id]
+        if self.settings.active_account_id == account_id and self.settings.accounts:
+            self.settings.active_account_id = self.settings.accounts[0].id
+        self.settings.save()
+
+        delete_rclone_remote(self.settings.rclone_config, acc.remote_name)
+        remove_nautilus_bookmark(acc.mount_dir)
+        pf = pins_file_for_account(account_id)
+        if pf.is_file():
+            try:
+                pf.unlink()
+            except OSError:
+                pass
+
+        # Eliminar el directorio punto de montaje solo si ha quedado completamente vacío
+        mp = Path(acc.mount_dir)
+        if mp.is_dir():
+            try:
+                mp.rmdir()
+            except OSError:
+                pass
+
+        self.write_unified_runtime_state()
+        self._schedule_ui_refresh()
+        return True, f"Cuenta «{acc.display_title}» desvinculada."
+
+    # ------------------------------------------------------------------
+    # Acciones globales y por cuenta
     # ------------------------------------------------------------------
 
     def open_uri(self, uri: str) -> None:
@@ -127,9 +419,12 @@ class GDriveApplication(Adw.Application):
 
         GLib.idle_add(_launch)
 
-    def open_mount_folder(self) -> None:
-        os.makedirs(self.settings.mount_dir, exist_ok=True)
-        uri = Gio.File.new_for_path(self.settings.mount_dir).get_uri()
+    def open_mount_folder(self, account_id: str | None = None) -> None:
+        slot = self.get_slot(account_id)
+        if not slot:
+            return
+        os.makedirs(slot.account.mount_dir, exist_ok=True)
+        uri = Gio.File.new_for_path(slot.account.mount_dir).get_uri()
         self.open_uri(uri)
 
     def copy_text_to_clipboard(self, text: str) -> None:
@@ -138,30 +433,36 @@ class GDriveApplication(Adw.Application):
             if display:
                 display.get_clipboard().set(text)
             if shutil.which("wl-copy"):
-                subprocess.Popen(
-                    ["wl-copy", text],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                subprocess.Popen(["wl-copy", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return False
 
         GLib.idle_add(_copy)
 
-    def trigger_oauth_reconnect(self) -> None:
-        self.engine.start_oauth_reconnect(open_browser=self.open_uri)
+    def trigger_oauth_reconnect(self, account_id: str | None = None) -> None:
+        slot = self.get_slot(account_id)
+        if slot:
+            slot.engine.start_oauth_reconnect(open_browser=self.open_uri)
 
-    def pause_all(self) -> None:
-        self.cache_manager.set_paused(True)
-        threading.Thread(target=self.engine.pause_sync, daemon=True).start()
+    def pause_account(self, account_id: str | None = None) -> None:
+        slot = self.get_slot(account_id)
+        if slot:
+            slot.cache_manager.set_paused(True)
+            threading.Thread(target=slot.engine.pause_sync, daemon=True).start()
 
-    def resume_all(self) -> None:
-        self.cache_manager.set_paused(False)
-        threading.Thread(target=self.engine.resume_sync, daemon=True).start()
+    def resume_account(self, account_id: str | None = None) -> None:
+        slot = self.get_slot(account_id)
+        if slot:
+            slot.cache_manager.set_paused(False)
+            threading.Thread(target=slot.engine.resume_sync, daemon=True).start()
 
-    def refresh_remote(self, rel_path: str = "") -> None:
+    def refresh_remote(self, account_id: str | None = None, rel_path: str = "") -> None:
+        slot = self.get_slot(account_id)
+        if not slot:
+            return
+
         def _bg() -> None:
             try:
-                self.engine.refresh_directory(rel_path)
+                slot.engine.refresh_directory(rel_path)
             except Exception:
                 pass
 
@@ -173,15 +474,16 @@ class GDriveApplication(Adw.Application):
 
     def quit_daemon(self) -> None:
         self.ipc_server.stop()
-        self.cache_manager.shutdown()
-        self.engine.shutdown()
+        for slot in list(self.slots.values()):
+            slot.cache_manager.shutdown()
+            slot.engine.shutdown()
         if self._held:
             self._held = False
             self.release()
         self.quit()
 
     # ------------------------------------------------------------------
-    # Notificaciones nativas con botones interactivos
+    # Notificaciones de escritorio
     # ------------------------------------------------------------------
 
     def send_desktop_notification(
@@ -189,7 +491,7 @@ class GDriveApplication(Adw.Application):
         title: str,
         body: str,
         urgency: str = "normal",
-        with_oauth_actions: bool = False,
+        oauth_account_id: str | None = None,
     ) -> None:
         if not self.settings.notifications_enabled:
             return
@@ -204,115 +506,156 @@ class GDriveApplication(Adw.Application):
                 "-u",
                 urgency,
             ]
-            if with_oauth_actions:
-                cmd.extend(
-                    [
-                        "-A",
-                        "reconnect=Reconectar cuenta",
-                        "-A",
-                        "panel=Abrir panel",
-                    ]
-                )
+            if oauth_account_id:
+                cmd.extend(["-A", "reconnect=Reconectar cuenta", "-A", "panel=Abrir panel"])
             cmd.extend([title, body])
             try:
                 res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
                 chosen = (res.stdout or "").strip()
-                if chosen == "reconnect":
+                if chosen == "reconnect" and oauth_account_id:
+                    GLib.idle_add(self.select_active_account, oauth_account_id)
                     GLib.idle_add(self.present_main_window)
-                    GLib.idle_add(self.trigger_oauth_reconnect)
+                    GLib.idle_add(self.trigger_oauth_reconnect, oauth_account_id)
                 elif chosen == "panel":
+                    if oauth_account_id:
+                        GLib.idle_add(self.select_active_account, oauth_account_id)
                     GLib.idle_add(self.present_main_window)
             except Exception:
                 pass
 
         threading.Thread(target=_notify_worker, daemon=True).start()
 
-    def _on_auth_alert_from_thread(self, message: str) -> None:
+    def _on_auth_alert_from_thread(self, engine: RcloneEngine, message: str) -> None:
         self.send_desktop_notification(
-            "⚠️ Sesión de Google Drive caducada",
+            f"⚠️ Sesión caducada ({engine.account.short_title})",
             message,
             urgency="critical",
-            with_oauth_actions=True,
+            oauth_account_id=engine.account.id,
         )
 
-    def _on_oauth_success_from_thread(self) -> None:
+    def _on_oauth_success_from_thread(self, engine: RcloneEngine) -> None:
         self.send_desktop_notification(
-            "✓ Conectado a Google Drive",
-            f"Tu cuenta se ha reconectado y la unidad se está montando en {self.settings.mount_dir}.",
+            f"✓ Conectado ({engine.account.short_title})",
+            f"Unidad montada en {engine.account.mount_dir}.",
             urgency="normal",
         )
         if self.window:
-            GLib.idle_add(self.window.show_toast, "¡Cuenta de Google conectada con éxito!")
+            GLib.idle_add(self.window.show_toast, f"¡Cuenta «{engine.account.short_title}» conectada!")
 
     # ------------------------------------------------------------------
-    # Despachador IPC (usado por Nautilus y CLI)
+    # Despachador IPC multicuenta
     # ------------------------------------------------------------------
 
     def _handle_ipc_request(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = req.get("cmd", "")
+        req_acc = req.get("account")
 
         if cmd == "status":
-            used_b, cache_files = self.cache_manager.get_effective_cache_usage()
+            accounts_out = []
+            for s in self.slots.values():
+                used_b, cache_files = s.cache_manager.get_effective_cache_usage()
+                accounts_out.append(
+                    {
+                        "id": s.account.id,
+                        "label": s.account.short_title,
+                        "email": s.account.email,
+                        "remote": s.account.remote_name,
+                        "mount_dir": s.account.mount_dir,
+                        "state": s.engine.state,
+                        "error": s.engine.error_message,
+                        "speed": format_speed((s.engine.stats or {}).get("speed", 0)),
+                        "cache_used": format_bytes(used_b),
+                        "cache_files": cache_files,
+                        "pinned_count": len(s.cache_manager.pinned),
+                        "quota": {
+                            "used": format_bytes((s.engine.quota or {}).get("used")),
+                            "total": format_bytes((s.engine.quota or {}).get("total")),
+                        },
+                    }
+                )
             return {
                 "ok": True,
-                "state": self.engine.state,
-                "error": self.engine.error_message,
-                "mount_dir": self.settings.mount_dir,
-                "remote": self.settings.remote_name,
-                "speed": format_speed((self.engine.stats or {}).get("speed", 0)),
-                "cache_used": format_bytes(used_b),
-                "cache_files": cache_files,
-                "pinned_count": len(self.cache_manager.pinned),
-                "quota": {
-                    "used": format_bytes((self.engine.quota or {}).get("used")),
-                    "total": format_bytes((self.engine.quota or {}).get("total")),
-                },
+                "active_account": self.settings.active_account_id,
+                "accounts": accounts_out,
             }
 
         if cmd == "open_ui":
-            GLib.idle_add(self.present_main_window)
+            if req_acc:
+                GLib.idle_add(self.select_active_account, req_acc)
+            GLib.idle_add(self.present_main_window, False)
+            return {"ok": True}
+
+        if cmd == "add_account":
+            GLib.idle_add(self.present_main_window, True)
             return {"ok": True}
 
         if cmd == "reconnect":
-            GLib.idle_add(self.present_main_window)
-            GLib.idle_add(self.trigger_oauth_reconnect)
+            slot = self.get_slot(req_acc)
+            if slot:
+                GLib.idle_add(self.select_active_account, slot.account.id)
+                GLib.idle_add(self.present_main_window, False)
+                GLib.idle_add(self.trigger_oauth_reconnect, slot.account.id)
             return {"ok": True}
 
         if cmd == "pin":
             paths = req.get("paths") or []
-            added = self.cache_manager.pin_paths(paths)
-            if added:
+            grouped: dict[str, list[str]] = {}
+            for p in paths:
+                s = self.find_slot_for_path(p)
+                if s:
+                    grouped.setdefault(s.account.id, []).append(p)
+            added_all: list[str] = []
+            for aid, ps in grouped.items():
+                added_all.extend(self.slots[aid].cache_manager.pin_paths(ps))
+            if added_all:
                 self.send_desktop_notification(
                     "📌 Disponible sin conexión",
-                    f"Descargando copia local para {len(added)} elemento(s).",
+                    f"Descargando copia local para {len(added_all)} elemento(s).",
                 )
-            return {"ok": True, "pinned": added}
+            return {"ok": True, "pinned": added_all}
 
         if cmd == "evict":
             paths = req.get("paths") or []
-            ok, msg = self.cache_manager.evict_paths(paths)
-            self.send_desktop_notification(
-                "☁️ Espacio local" if ok else "⚠️ No se pudo liberar espacio",
-                msg,
-            )
-            return {"ok": ok, "message": msg}
+            grouped_ev: dict[str, list[str]] = {}
+            for p in paths:
+                s = self.find_slot_for_path(p)
+                if s:
+                    grouped_ev.setdefault(s.account.id, []).append(p)
+            msgs: list[str] = []
+            all_ok = True
+            for aid, ps in grouped_ev.items():
+                ok, msg = self.slots[aid].cache_manager.evict_paths(ps)
+                all_ok = all_ok and ok
+                msgs.append(msg)
+            summary = " · ".join(msgs) if msgs else "Ruta fuera de Google Drive."
+            self.send_desktop_notification("☁️ Espacio local", summary)
+            return {"ok": all_ok, "message": summary}
 
         if cmd == "open_web":
-            rel = self._to_rel(req.get("path", ""))
+            raw_path = req.get("path", "")
+            slot = self.find_slot_for_path(raw_path) or self.get_slot(req_acc)
+            if not slot:
+                return {"ok": False, "error": "Cuenta no encontrada."}
+            rel = self._to_rel(raw_path, slot.account.mount_dir)
             try:
-                if self.engine.state in (STATE_MOUNTED, STATE_SYNCING):
-                    url = self.engine.get_drive_web_url(rel)
-                else:
-                    url = "https://drive.google.com/drive/my-drive"
+                url = (
+                    slot.engine.get_drive_web_url(rel)
+                    if slot.engine.state in (STATE_MOUNTED, STATE_SYNCING)
+                    else "https://drive.google.com/drive/my-drive"
+                )
                 self.open_uri(url)
                 return {"ok": True, "url": url}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
 
         if cmd == "copy_link":
-            rel = self._to_rel(req.get("path", ""))
+            raw_path = req.get("path", "")
+            slot = self.find_slot_for_path(raw_path) or self.get_slot(req_acc)
+            if not slot:
+                return {"ok": False, "error": "Ruta fuera de Google Drive."}
+            rel = self._to_rel(raw_path, slot.account.mount_dir)
             try:
-                url = self.engine.get_public_share_link(rel)
+                url = slot.engine.get_public_share_link(rel)
                 self.copy_text_to_clipboard(url)
                 self.send_desktop_notification("🔗 Enlace copiado", url)
                 return {"ok": True, "url": url}
@@ -321,16 +664,27 @@ class GDriveApplication(Adw.Application):
                 return {"ok": False, "error": str(exc)}
 
         if cmd == "refresh":
-            rel = self._to_rel(req.get("path", ""))
-            self.refresh_remote(rel)
+            raw_path = req.get("path", "")
+            slot = self.find_slot_for_path(raw_path) or self.get_slot(req_acc)
+            if slot:
+                rel = self._to_rel(raw_path, slot.account.mount_dir)
+                self.refresh_remote(slot.account.id, rel)
             return {"ok": True}
 
         if cmd == "pause":
-            self.pause_all()
+            if req_acc:
+                self.pause_account(req_acc)
+            else:
+                for aid in self.slots:
+                    self.pause_account(aid)
             return {"ok": True}
 
         if cmd == "resume":
-            self.resume_all()
+            if req_acc:
+                self.resume_account(req_acc)
+            else:
+                for aid in self.slots:
+                    self.resume_account(aid)
             return {"ok": True}
 
         if cmd == "quit":
@@ -339,11 +693,12 @@ class GDriveApplication(Adw.Application):
 
         return {"ok": False, "error": f"Comando desconocido: {cmd}"}
 
-    def _to_rel(self, path: str) -> str:
+    @staticmethod
+    def _to_rel(path: str, mount_dir: str) -> str:
         if not path:
             return ""
         norm_p = os.path.normpath(path)
-        norm_m = os.path.normpath(self.settings.mount_dir)
+        norm_m = os.path.normpath(mount_dir)
         if norm_p == norm_m:
             return ""
         if norm_p.startswith(norm_m + os.sep):

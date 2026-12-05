@@ -1,11 +1,15 @@
-"""Configuración persistente, utilidades de formato y lectura/actualización segura de rclone.conf."""
+"""Configuración multicuenta, utilidades de formato, marcadores Nautilus y gestión segura de rclone.conf."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
+import unicodedata
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +29,7 @@ SETTINGS_FILE = CONFIG_DIR / "settings.json"
 PINS_FILE = STATE_DIR / "pins.json"
 RUNTIME_STATE_FILE = STATE_DIR / "runtime_state.json"
 SOCKET_PATH = RUNTIME_DIR / "gdrive-desktop.sock"
+GTK_BOOKMARKS_FILE = HOME / ".config" / "gtk-3.0" / "bookmarks"
 
 
 def detect_rclone_binary() -> str:
@@ -35,20 +40,60 @@ def detect_rclone_binary() -> str:
     return found or str(local_bin)
 
 
+def pins_file_for_account(account_id: str) -> Path:
+    if account_id == "gdrive":
+        return PINS_FILE
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", account_id)
+    return STATE_DIR / f"pins_{safe}.json"
+
+
+def slugify_remote_name(raw_label: str, existing: set[str]) -> str:
+    norm = unicodedata.normalize("NFKD", raw_label).encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "_", norm).strip("_") or "cuenta"
+    base = slug if slug.startswith("gdrive_") else f"gdrive_{slug}"
+    candidate = base
+    idx = 2
+    while candidate in existing:
+        candidate = f"{base}_{idx}"
+        idx += 1
+    return candidate
+
+
 @dataclass
-class Settings:
+class AccountConfig:
+    id: str = "gdrive"
+    label: str = "Principal"
     remote_name: str = "gdrive"
     mount_dir: str = str(HOME / "Google Drive")
+    email: str = ""
+    display_name: str = ""
+    vfs_cache_max_size: str = "50G"
+    bwlimit: str = ""
+    enabled: bool = True
+
+    @property
+    def display_title(self) -> str:
+        if self.email and self.label and self.label != self.email:
+            return f"{self.label} ({self.email})"
+        return self.email or self.label or self.remote_name
+
+    @property
+    def short_title(self) -> str:
+        return self.label or self.email or self.remote_name
+
+
+@dataclass
+class Settings:
     rclone_config: str = str(HOME / ".config" / "rclone" / "rclone.conf")
     rclone_bin: str = field(default_factory=detect_rclone_binary)
     cache_dir: str = str(HOME / ".cache" / "rclone")
-    vfs_cache_max_size: str = "50G"
     vfs_cache_max_age: str = "720h"
-    bwlimit: str = ""
     export_formats: str = "docx,xlsx,pptx,svg"
     poll_interval: str = "15s"
     notifications_enabled: bool = True
     autostart_mount: bool = True
+    active_account_id: str = "gdrive"
+    accounts: list[AccountConfig] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -56,18 +101,55 @@ class Settings:
         if SETTINGS_FILE.is_file():
             try:
                 raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-                valid_keys = {f for f in cls.__dataclass_fields__}
-                filtered = {k: v for k, v in raw.items() if k in valid_keys}
-                return cls(**filtered)
+                accounts_raw = raw.get("accounts")
+                accounts: list[AccountConfig] = []
+                if isinstance(accounts_raw, list) and accounts_raw:
+                    acc_fields = set(AccountConfig.__dataclass_fields__.keys())
+                    for item in accounts_raw:
+                        if isinstance(item, dict):
+                            accounts.append(AccountConfig(**{k: v for k, v in item.items() if k in acc_fields}))
+                else:
+                    # Migración transparente desde formato monocuenta v1.0
+                    rem = raw.get("remote_name", "gdrive")
+                    mdir = raw.get("mount_dir", str(HOME / "Google Drive"))
+                    accounts.append(
+                        AccountConfig(
+                            id=rem,
+                            label="Principal",
+                            remote_name=rem,
+                            mount_dir=mdir,
+                            vfs_cache_max_size=raw.get("vfs_cache_max_size", "50G"),
+                            bwlimit=raw.get("bwlimit", ""),
+                            enabled=True,
+                        )
+                    )
+
+                top_fields = {f for f in cls.__dataclass_fields__ if f != "accounts"}
+                filtered = {k: v for k, v in raw.items() if k in top_fields}
+                inst = cls(**filtered, accounts=accounts)
+                if not any(a.id == inst.active_account_id for a in inst.accounts) and inst.accounts:
+                    inst.active_account_id = inst.accounts[0].id
+                inst.save()
+                return inst
             except Exception:
                 pass
-        s = cls()
+
+        default_acc = AccountConfig()
+        s = cls(active_account_id=default_acc.id, accounts=[default_acc])
         s.save()
         return s
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(SETTINGS_FILE, asdict(self))
+        payload = asdict(self)
+        atomic_write_json(SETTINGS_FILE, payload)
+
+    def get_account(self, account_id: str | None = None) -> AccountConfig | None:
+        target = account_id or self.active_account_id
+        for a in self.accounts:
+            if a.id == target:
+                return a
+        return self.accounts[0] if self.accounts else None
 
 
 def atomic_write_json(target: Path, payload: Any) -> None:
@@ -84,6 +166,45 @@ def atomic_write_json(target: Path, payload: Any) -> None:
             pass
         raise
 
+
+# ------------------------------------------------------------------
+# Marcadores de la barra lateral de Nautilus
+# ------------------------------------------------------------------
+
+def ensure_nautilus_bookmark(mount_dir: str, label: str) -> None:
+    try:
+        GTK_BOOKMARKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        uri = "file://" + urllib.parse.quote(os.path.abspath(mount_dir))
+        existing_lines = (
+            GTK_BOOKMARKS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+            if GTK_BOOKMARKS_FILE.is_file()
+            else []
+        )
+        for line in existing_lines:
+            if line.split(" ", 1)[0] == uri:
+                return
+        existing_lines.append(f"{uri} {label}")
+        GTK_BOOKMARKS_FILE.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def remove_nautilus_bookmark(mount_dir: str) -> None:
+    if not GTK_BOOKMARKS_FILE.is_file():
+        return
+    try:
+        uri = "file://" + urllib.parse.quote(os.path.abspath(mount_dir))
+        lines = GTK_BOOKMARKS_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        kept = [ln for ln in lines if ln.split(" ", 1)[0] != uri]
+        if len(kept) != len(lines):
+            GTK_BOOKMARKS_FILE.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------------
+# Lectura/edición segura de rclone.conf y perfil Google Drive API
+# ------------------------------------------------------------------
 
 def read_rclone_remote(conf_path: str | Path, remote_name: str) -> dict[str, str]:
     """Lee las claves de `[remote_name]` en rclone.conf sin alterar formato ni comentarios."""
@@ -130,8 +251,19 @@ def list_rclone_drive_remotes(conf_path: str | Path) -> list[str]:
     return remotes
 
 
+def get_shared_custom_oauth_credentials(conf_path: str | Path) -> tuple[str, str]:
+    """Busca un `client_id` y `client_secret` propios ya configurados en cualquier remoto Drive."""
+    for rem in list_rclone_drive_remotes(conf_path):
+        cfg = read_rclone_remote(conf_path, rem)
+        cid = cfg.get("client_id", "").strip()
+        csec = cfg.get("client_secret", "").strip()
+        if cid and csec:
+            return cid, csec
+    return "", ""
+
+
 def update_rclone_remote_keys(conf_path: str | Path, remote_name: str, updates: dict[str, str]) -> None:
-    """Actualiza de forma atómica claves dentro de `[remote_name]` preservando el resto del archivo."""
+    """Actualiza o crea de forma atómica `[remote_name]` preservando el resto de rclone.conf."""
     p = Path(conf_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     old_mode = p.stat().st_mode & 0o777 if p.is_file() else 0o600
@@ -175,7 +307,8 @@ def update_rclone_remote_keys(conf_path: str | Path, remote_name: str, updates: 
         if out and out[-1].strip():
             out.append("")
         out.append(header)
-        out.append("type = drive")
+        if "type" not in updates:
+            out.append("type = drive")
         if "scope" not in updates:
             out.append("scope = drive")
         for k, v in updates.items():
@@ -194,6 +327,63 @@ def update_rclone_remote_keys(conf_path: str | Path, remote_name: str, updates: 
         except OSError:
             pass
         raise
+
+
+def delete_rclone_remote(conf_path: str | Path, remote_name: str) -> None:
+    """Elimina de forma atómica la sección `[remote_name]` de rclone.conf."""
+    p = Path(conf_path)
+    if not p.is_file():
+        return
+    old_mode = p.stat().st_mode & 0o777
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    header = f"[{remote_name}]"
+    out: list[str] = []
+    skip = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            skip = stripped == header
+        if not skip:
+            out.append(line)
+
+    content = "\n".join(out).rstrip() + ("\n" if out else "")
+    fd, tmp_name = tempfile.mkstemp(prefix=".rclone.conf.", dir=str(p.parent))
+    try:
+        os.chmod(fd, old_mode or 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def fetch_google_user_profile(conf_path: str | Path, remote_name: str) -> dict[str, str]:
+    """Obtiene `displayName` y `emailAddress` de Google Drive API v3 usando el token actual."""
+    cfg = read_rclone_remote(conf_path, remote_name)
+    token_raw = cfg.get("token", "")
+    if not token_raw:
+        return {}
+    try:
+        access_token = json.loads(token_raw).get("access_token", "")
+        if not access_token:
+            return {}
+        req = urllib.request.Request(
+            "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress)",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        user = data.get("user") or {}
+        return {
+            "display_name": str(user.get("displayName") or "").strip(),
+            "email": str(user.get("emailAddress") or "").strip(),
+        }
+    except Exception:
+        return {}
 
 
 def inspect_token_metadata(conf_path: str | Path, remote_name: str) -> dict[str, Any]:

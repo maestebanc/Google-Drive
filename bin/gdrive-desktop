@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Punto de entrada CLI y demonio para Google Drive para Linux."""
+"""Punto de entrada CLI y demonio multicuenta para Google Drive para Linux."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import os
 import sys
 from pathlib import Path
 
-# Permitir importación directa desde el repositorio en /home/maec/GIT/Google Drive
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -20,25 +19,26 @@ from gdrive_desktop.ipc import send_ipc_command
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gdrive-desktop",
-        description="Cliente nativo de Google Drive para Linux (GNOME / GTK4 / Nautilus)",
+        description="Cliente nativo multicuenta de Google Drive para Linux (GNOME / GTK4 / Nautilus)",
     )
-    p.add_argument("--daemon", action="store_true", help="Iniciar en segundo plano (bandeja + montaje FUSE)")
-    p.add_argument("--reconnect", action="store_true", help="Iniciar flujo OAuth en un clic para reconectar Google")
-    p.add_argument("--status", action="store_true", help="Mostrar estado actual del demonio en JSON")
-    p.add_argument("--pin", nargs="+", metavar="RUTA", help="Marcar archivo(s) o carpeta(s) como Disponibles sin conexión")
+    p.add_argument("--daemon", action="store_true", help="Iniciar en segundo plano (bandeja + montajes FUSE)")
+    p.add_argument("--add-account", action="store_true", help="Abrir asistente para vincular otra cuenta de Google")
+    p.add_argument("--account", metavar="CUENTA", help="ID, etiqueta o correo de la cuenta objetivo")
+    p.add_argument("--reconnect", action="store_true", help="Iniciar flujo OAuth para reconectar cuenta")
+    p.add_argument("--status", action="store_true", help="Mostrar estado de todas las cuentas en JSON")
+    p.add_argument("--pin", nargs="+", metavar="RUTA", help="Marcar archivo(s)/carpeta(s) como Disponibles sin conexión")
     p.add_argument("--evict", nargs="+", metavar="RUTA", help="Liberar espacio local (dejar Solo en la nube)")
     p.add_argument("--open-web", metavar="RUTA", help="Abrir archivo o carpeta en Google Drive web")
     p.add_argument("--copy-link", metavar="RUTA", help="Crear/obtener enlace público y copiarlo al portapapeles")
-    p.add_argument("--pause", action="store_true", help="Pausar sincronización")
-    p.add_argument("--resume", action="store_true", help="Reanudar sincronización")
-    p.add_argument("--quit", action="store_true", help="Desmontar Google Drive y detener el demonio")
+    p.add_argument("--pause", action="store_true", help="Pausar sincronización (de una cuenta o todas)")
+    p.add_argument("--resume", action="store_true", help="Reanudar sincronización (de una cuenta o todas)")
+    p.add_argument("--quit", action="store_true", help="Desmontar todas las unidades y detener el demonio")
     return p
 
 
 def main() -> int:
     args = build_parser().parse_args()
 
-    # Órdenes rápidas hacia el demonio existente
     if args.status:
         resp = send_ipc_command({"cmd": "status"})
         print(json.dumps(resp, ensure_ascii=False, indent=2))
@@ -67,31 +67,36 @@ def main() -> int:
         return 1
 
     if args.pause:
-        resp = send_ipc_command({"cmd": "pause"})
+        resp = send_ipc_command({"cmd": "pause", "account": args.account})
         return 0 if resp.get("ok") else 1
 
     if args.resume:
-        resp = send_ipc_command({"cmd": "resume"})
+        resp = send_ipc_command({"cmd": "resume", "account": args.account})
         return 0 if resp.get("ok") else 1
 
     if args.quit:
         resp = send_ipc_command({"cmd": "quit"})
         return 0 if resp.get("ok") else 1
 
-    # Si ya hay un demonio corriendo, delegarle abrir la ventana o reconectar
     ping = send_ipc_command({"cmd": "status"}, timeout=1.2)
     if ping.get("ok"):
         if args.daemon:
             return 0
-        if args.reconnect:
-            send_ipc_command({"cmd": "reconnect"})
+        if args.add_account:
+            send_ipc_command({"cmd": "add_account"})
+        elif args.reconnect:
+            send_ipc_command({"cmd": "reconnect", "account": args.account})
         else:
-            send_ipc_command({"cmd": "open_ui"})
+            send_ipc_command({"cmd": "open_ui", "account": args.account})
         return 0
 
     from gdrive_desktop.app import GDriveApplication
 
-    app = GDriveApplication(start_hidden=args.daemon, auto_reconnect=args.reconnect)
+    app = GDriveApplication(
+        start_hidden=args.daemon,
+        auto_reconnect=args.reconnect,
+        open_add_wizard=args.add_account,
+    )
     return app.run([])
 
 

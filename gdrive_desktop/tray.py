@@ -1,4 +1,4 @@
-"""Icono en la barra superior de GNOME (StatusNotifierItem + DBusMenu)."""
+"""Icono multicuenta en la barra superior de GNOME (StatusNotifierItem + DBusMenu)."""
 
 from __future__ import annotations
 
@@ -23,28 +23,40 @@ from .rclone_engine import (
 )
 
 if TYPE_CHECKING:
-    from .app import GDriveApplication
+    from .app import AccountSlot, GDriveApplication
 
 
-STATE_LABELS = {
-    STATE_MOUNTED: "● Google Drive — Sincronizado",
-    STATE_SYNCING: "↻ Google Drive — Sincronizando…",
-    STATE_STARTING: "⏳ Google Drive — Conectando…",
-    STATE_PAUSED: "⏸ Google Drive — En pausa",
-    STATE_AUTH_REQUIRED: "⚠️ Google Drive — Sesión caducada",
-    STATE_AUTH_IN_PROGRESS: "🔑 Google Drive — Autorizando en navegador…",
-    STATE_ERROR: "⚠️ Google Drive — Error de conexión",
-    STATE_STOPPED: "○ Google Drive — Desmontado",
+STATE_DOT = {
+    STATE_MOUNTED: "●",
+    STATE_SYNCING: "↻",
+    STATE_STARTING: "⏳",
+    STATE_PAUSED: "⏸",
+    STATE_AUTH_REQUIRED: "⚠️",
+    STATE_AUTH_IN_PROGRESS: "🔑",
+    STATE_ERROR: "⚠️",
+    STATE_STOPPED: "○",
+}
+
+STATE_SHORT_TEXT = {
+    STATE_MOUNTED: "Sincronizado",
+    STATE_SYNCING: "Sincronizando…",
+    STATE_STARTING: "Conectando…",
+    STATE_PAUSED: "En pausa",
+    STATE_AUTH_REQUIRED: "Sesión caducada",
+    STATE_AUTH_IN_PROGRESS: "Autorizando…",
+    STATE_ERROR: "Error",
+    STATE_STOPPED: "Desmontado",
 }
 
 
 class GDriveDBusMenu(dbus.service.Object):
-    """Implementación de `com.canonical.dbusmenu` para AppIndicator en GNOME."""
+    """Implementación multicuenta de `com.canonical.dbusmenu`."""
 
     def __init__(self, bus: dbus.Bus, controller: "TrayController"):
         super().__init__(bus, "/MenuBar")
         self.controller = controller
         self.revision = 1
+        self._actions: dict[int, tuple[str, str]] = {}
 
     @dbus.service.method("org.freedesktop.DBus.Introspectable", out_signature="s")
     def Introspect(self) -> str:
@@ -90,19 +102,24 @@ class GDriveDBusMenu(dbus.service.Object):
     def AboutToShow(self, _id: int) -> bool:
         return True
 
-    def _item(self, item_id: int, label: str, enabled: bool = True) -> tuple[Any, ...]:
-        return (
-            dbus.Int32(item_id),
-            dbus.Dictionary(
-                {
-                    "label": dbus.String(label),
-                    "enabled": dbus.Boolean(enabled),
-                    "visible": dbus.Boolean(True),
-                },
-                signature="sv",
-            ),
-            dbus.Array([], signature="v"),
-        )
+    def _item(
+        self,
+        item_id: int,
+        label: str,
+        enabled: bool = True,
+        children: list[tuple[Any, ...]] | None = None,
+    ) -> tuple[Any, ...]:
+        props: dict[str, Any] = {
+            "label": dbus.String(label),
+            "enabled": dbus.Boolean(enabled),
+            "visible": dbus.Boolean(True),
+        }
+        if children:
+            props["children-display"] = dbus.String("submenu")
+            ch_arr = dbus.Array(children, signature="(ia{sv}av)")
+        else:
+            ch_arr = dbus.Array([], signature="v")
+        return (dbus.Int32(item_id), dbus.Dictionary(props, signature="sv"), ch_arr)
 
     def _sep(self, item_id: int) -> tuple[Any, ...]:
         return (
@@ -111,71 +128,95 @@ class GDriveDBusMenu(dbus.service.Object):
             dbus.Array([], signature="v"),
         )
 
-    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
-    def GetLayout(self, _parent_id: int, _recursion_depth: int, _prop_names: list[str]) -> tuple[Any, ...]:
-        app = self.controller.app
-        eng = app.engine
-        state = eng.state
+    def _build_account_items(self, base_id: int, slot: "AccountSlot") -> list[tuple[Any, ...]]:
+        acc = slot.account
+        eng = slot.engine
+        st = eng.state
+        aid = acc.id
 
-        header_lbl = STATE_LABELS.get(state, "Google Drive")
         quota = eng.quota or {}
         used_q = quota.get("used")
         total_q = quota.get("total")
         if used_q is not None and total_q:
             pct = int(round((float(used_q) / float(total_q)) * 100))
-            quota_lbl = f"Espacio Drive: {format_bytes(used_q)} de {format_bytes(total_q)} ({pct}%)"
+            quota_lbl = f"Espacio: {format_bytes(used_q)} / {format_bytes(total_q)} ({pct}%)"
         elif used_q is not None:
-            quota_lbl = f"Espacio usado en Drive: {format_bytes(used_q)}"
+            quota_lbl = f"Espacio usado: {format_bytes(used_q)}"
         else:
             quota_lbl = "Espacio Drive: sin datos aún"
 
         speed = (eng.stats or {}).get("speed") or 0.0
-        disk_cache, _files_cnt = app.cache_manager.get_effective_cache_usage()
-        pinned_cnt = len(app.cache_manager.pinned)
-        perf_lbl = f"Red: {format_speed(speed)}  ·  Caché: {format_bytes(disk_cache)}  ·  Fijados: {pinned_cnt}"
+        cache_b, _ = slot.cache_manager.get_effective_cache_usage()
+        perf_lbl = f"Red: {format_speed(speed)}  ·  Caché: {format_bytes(cache_b)}"
 
-        items: list[tuple[Any, ...]] = [
-            self._item(1, header_lbl, enabled=False),
-            self._item(2, quota_lbl, enabled=False),
-            self._item(3, perf_lbl, enabled=False),
-            self._sep(4),
+        sub: list[tuple[Any, ...]] = [
+            self._item(base_id + 1, f"{STATE_DOT.get(st, '●')} {acc.display_title} — {STATE_SHORT_TEXT.get(st, st)}", enabled=False),
+            self._item(base_id + 2, quota_lbl, enabled=False),
+            self._item(base_id + 3, perf_lbl, enabled=False),
+            self._sep(base_id + 4),
         ]
 
-        if state in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
-            lbl_auth = (
-                "⏳ Autorizando en el navegador… (abrir enlace)"
-                if state == STATE_AUTH_IN_PROGRESS
-                else "🔑 Reconectar cuenta de Google ahora…"
-            )
-            items.append(self._item(10, lbl_auth, enabled=True))
-            items.append(self._sep(100))
+        if st in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
+            self._actions[base_id + 5] = ("reconnect", aid)
+            sub.append(self._item(base_id + 5, "🔑 Reconectar cuenta de Google…"))
+            sub.append(self._sep(base_id + 6))
 
-        items.extend(
-            [
-                self._item(11, "🪟 Abrir panel de Google Drive"),
-                self._item(12, "📂 Abrir carpeta ~/Google Drive"),
-                self._item(13, "🌐 Abrir Google Drive en la web"),
-                self._sep(14),
-            ]
-        )
+        self._actions[base_id + 7] = ("open_folder", aid)
+        sub.append(self._item(base_id + 7, f"📂 Abrir {acc.mount_dir.replace(str(acc.mount_dir).split('/Google')[0], '~')}"))
 
-        if state in (STATE_MOUNTED, STATE_SYNCING):
-            items.append(self._item(15, "⏸ Pausar sincronización"))
-            items.append(self._item(16, "🔄 Buscar cambios ahora"))
-        elif state == STATE_PAUSED:
-            items.append(self._item(15, "▶️ Reanudar sincronización"))
-        elif state in (STATE_STOPPED, STATE_ERROR):
-            items.append(self._item(15, "▶️ Conectar y montar unidad"))
+        self._actions[base_id + 8] = ("select_panel", aid)
+        sub.append(self._item(base_id + 8, "🪟 Ver esta cuenta en el panel"))
 
-        if state not in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
-            items.append(self._item(10, "🔑 Renovar sesión OAuth…"))
+        self._actions[base_id + 9] = ("open_web", aid)
+        sub.append(self._item(base_id + 9, "🌐 Abrir Google Drive en la web"))
 
-        items.extend(
-            [
-                self._sep(17),
-                self._item(18, "⏻ Desmontar y salir"),
-            ]
-        )
+        if st in (STATE_MOUNTED, STATE_SYNCING):
+            self._actions[base_id + 10] = ("pause", aid)
+            sub.append(self._item(base_id + 10, "⏸ Pausar sincronización"))
+            self._actions[base_id + 11] = ("refresh", aid)
+            sub.append(self._item(base_id + 11, "🔄 Buscar cambios ahora"))
+        elif st == STATE_PAUSED:
+            self._actions[base_id + 10] = ("resume", aid)
+            sub.append(self._item(base_id + 10, "▶️ Reanudar sincronización"))
+        elif st in (STATE_STOPPED, STATE_ERROR):
+            self._actions[base_id + 10] = ("mount", aid)
+            sub.append(self._item(base_id + 10, "▶️ Conectar y montar"))
+
+        if st not in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
+            self._actions[base_id + 12] = ("reconnect", aid)
+            sub.append(self._item(base_id + 12, "🔑 Renovar sesión OAuth…"))
+
+        return sub
+
+    @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
+    def GetLayout(self, _parent_id: int, _recursion_depth: int, _prop_names: list[str]) -> tuple[Any, ...]:
+        self._actions.clear()
+        slots = list(self.controller.app.slots.values())
+        items: list[tuple[Any, ...]] = []
+
+        if len(slots) == 1:
+            items.extend(self._build_account_items(100, slots[0]))
+        else:
+            items.append(self._item(1, f"Google Drive ({len(slots)} cuentas)", enabled=False))
+            items.append(self._sep(2))
+            for idx, slot in enumerate(slots, start=1):
+                base = idx * 100
+                st = slot.engine.state
+                dot = STATE_DOT.get(st, "●")
+                sub_items = self._build_account_items(base, slot)
+                title = f"{dot} {slot.account.display_title}"
+                items.append(self._item(base, title, enabled=True, children=sub_items))
+
+        items.append(self._sep(9000))
+        self._actions[9001] = ("open_panel", "")
+        items.append(self._item(9001, "🪟 Abrir panel de Google Drive"))
+
+        self._actions[9002] = ("add_account", "")
+        items.append(self._item(9002, "➕ Añadir otra cuenta de Google…"))
+
+        items.append(self._sep(9003))
+        self._actions[9004] = ("quit", "")
+        items.append(self._item(9004, "⏻ Desmontar todo y salir"))
 
         layout = (
             dbus.Int32(0),
@@ -192,7 +233,9 @@ class GDriveDBusMenu(dbus.service.Object):
     def Event(self, item_id: int, event_id: str, _data: Any, _timestamp: int) -> None:
         if event_id != "clicked":
             return
-        GLib.idle_add(self.controller.handle_menu_click, int(item_id))
+        act = self._actions.get(int(item_id))
+        if act:
+            GLib.idle_add(self.controller.dispatch_action, act[0], act[1])
 
     @dbus.service.signal("com.canonical.dbusmenu", signature="ui")
     def LayoutUpdated(self, revision: int, parent: int) -> None:
@@ -200,7 +243,7 @@ class GDriveDBusMenu(dbus.service.Object):
 
 
 class GDriveStatusNotifierItem(dbus.service.Object):
-    """Implementación de `org.kde.StatusNotifierItem`."""
+    """Implementación global de `org.kde.StatusNotifierItem`."""
 
     def __init__(self, bus: dbus.Bus, controller: "TrayController"):
         super().__init__(bus, "/StatusNotifierItem")
@@ -258,30 +301,31 @@ class GDriveStatusNotifierItem(dbus.service.Object):
 </node>"""
 
     def _props(self) -> dict[str, Any]:
-        eng = self.controller.app.engine
-        st = eng.state
-        hydrating_cnt = len(self.controller.app.cache_manager.hydrating)
+        slots = list(self.controller.app.slots.values())
+        states = [s.engine.state for s in slots]
+        any_hydrating = any(bool(s.cache_manager.hydrating) for s in slots)
 
-        if st in (STATE_AUTH_REQUIRED, STATE_ERROR):
+        if any(st in (STATE_AUTH_REQUIRED, STATE_ERROR) for st in states):
             icon = "gdrive-tray-error"
             status = "NeedsAttention"
-        elif st in (STATE_SYNCING, STATE_STARTING, STATE_AUTH_IN_PROGRESS) or hydrating_cnt > 0:
+            title = "Google Drive — Atención requerida"
+        elif any(st in (STATE_SYNCING, STATE_STARTING, STATE_AUTH_IN_PROGRESS) for st in states) or any_hydrating:
             icon = "gdrive-tray-sync"
             status = "Active"
-        elif st == STATE_PAUSED:
+            title = "Google Drive — Sincronizando…"
+        elif states and all(st in (STATE_PAUSED, STATE_STOPPED) for st in states):
             icon = "gdrive-tray-paused"
             status = "Active"
-        elif st == STATE_STOPPED:
-            icon = "gdrive-tray-paused"
-            status = "Passive"
+            title = "Google Drive — En pausa"
         else:
             icon = "gdrive-tray-ok"
             status = "Active"
+            title = f"Google Drive ({len(slots)} cuenta{'s' if len(slots) != 1 else ''})"
 
         return {
             "Category": dbus.String("ApplicationStatus"),
             "Id": dbus.String("gdrive-desktop"),
-            "Title": dbus.String(STATE_LABELS.get(st, "Google Drive")),
+            "Title": dbus.String(title),
             "Status": dbus.String(status),
             "IconName": dbus.String(icon),
             "IconThemePath": dbus.String(str(DATA_DIR / "icons")),
@@ -341,7 +385,6 @@ class TrayController:
         self.sni = GDriveStatusNotifierItem(self.bus, self)
         self._register_with_watcher()
 
-        # Re-registrar automáticamente si GNOME Shell reinicia StatusNotifierWatcher
         self.bus.add_signal_receiver(
             self._on_watcher_owner_changed,
             signal_name="NameOwnerChanged",
@@ -370,26 +413,33 @@ class TrayController:
         except Exception:
             pass
 
-    def handle_menu_click(self, item_id: int) -> bool:
-        eng = self.app.engine
-        if item_id == 10:
-            self.app.present_main_window()
-            self.app.trigger_oauth_reconnect()
-        elif item_id == 11:
-            self.app.present_main_window()
-        elif item_id == 12:
-            self.app.open_mount_folder()
-        elif item_id == 13:
-            self.app.open_uri("https://drive.google.com/drive/my-drive")
-        elif item_id == 15:
-            if eng.state in (STATE_MOUNTED, STATE_SYNCING):
-                self.app.pause_all()
-            elif eng.state == STATE_PAUSED:
-                self.app.resume_all()
-            else:
-                eng.start_mount()
-        elif item_id == 16:
-            self.app.refresh_remote()
-        elif item_id == 18:
-            self.app.quit_daemon()
+    def dispatch_action(self, action: str, account_id: str) -> bool:
+        app = self.app
+        if action == "open_panel":
+            app.present_main_window()
+        elif action == "select_panel":
+            app.select_active_account(account_id)
+            app.present_main_window()
+        elif action == "add_account":
+            app.present_main_window(open_add_dialog=True)
+        elif action == "open_folder":
+            app.open_mount_folder(account_id)
+        elif action == "open_web":
+            app.open_uri("https://drive.google.com/drive/my-drive")
+        elif action == "reconnect":
+            app.select_active_account(account_id)
+            app.present_main_window()
+            app.trigger_oauth_reconnect(account_id)
+        elif action == "pause":
+            app.pause_account(account_id)
+        elif action == "resume":
+            app.resume_account(account_id)
+        elif action == "mount":
+            slot = app.get_slot(account_id)
+            if slot:
+                slot.engine.start_mount()
+        elif action == "refresh":
+            app.refresh_remote(account_id)
+        elif action == "quit":
+            app.quit_daemon()
         return False

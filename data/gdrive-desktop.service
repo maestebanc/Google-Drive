@@ -1,5 +1,5 @@
 [Unit]
-Description=Google Drive para Linux (Demonio, Montaje VFS y Bandeja GNOME)
+Description=Google Drive para Linux (Demonio Multicuenta, Montajes VFS y Bandeja GNOME)
 After=graphical-session.target network-online.target
 Wants=network-online.target
 PartOf=graphical-session.target
@@ -7,7 +7,7 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 ExecStart=/home/maec/.local/bin/gdrive-desktop --daemon
-ExecStop=/usr/bin/fusermount3 -uz "%h/Google Drive"
+ExecStopPost=-/usr/bin/fusermount3 -uz "%h/Google Drive"
 Restart=on-failure
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

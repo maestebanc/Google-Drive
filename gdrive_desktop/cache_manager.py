@@ -1,17 +1,16 @@
-"""Gestor de caché VFS, archivos fijados sin conexión (Pinning) y liberación segura de espacio."""
+"""Gestor por cuenta de caché VFS, elementos fijados sin conexión y liberación segura."""
 
 from __future__ import annotations
 
 import json
 import os
 import queue
-import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import PINS_FILE, RUNTIME_STATE_FILE, Settings, atomic_write_json
+from .config import AccountConfig, Settings, atomic_write_json, pins_file_for_account
 from .rclone_engine import RcloneEngine, STATE_MOUNTED, STATE_SYNCING
 
 
@@ -26,17 +25,20 @@ def _normalize_rel_path(path_or_rel: str, mount_dir: str) -> str:
 
 
 class CacheManager:
-    """Gestiona los elementos fijados offline, hidratación en segundo plano y estado para Nautilus."""
+    """Gestiona los elementos fijados offline y caché VFS de una cuenta concreta."""
 
     def __init__(
         self,
         settings: Settings,
+        account: AccountConfig,
         engine: RcloneEngine,
         on_change: Callable[[], None] | None = None,
     ):
         self.settings = settings
+        self.account = account
         self.engine = engine
         self.on_change = on_change
+        self.pins_file = pins_file_for_account(account.id)
 
         self._lock = threading.RLock()
         self.pinned: dict[str, dict[str, Any]] = self._load_pins()
@@ -47,13 +49,15 @@ class CacheManager:
 
         self._job_queue: queue.Queue[str] = queue.Queue()
         self._stop_event = threading.Event()
-        self._worker = threading.Thread(target=self._hydrate_loop, name="pin-hydrator", daemon=True)
+        self._worker = threading.Thread(
+            target=self._hydrate_loop, name=f"hydrator-{account.id}", daemon=True
+        )
         self._worker.start()
 
     def _load_pins(self) -> dict[str, dict[str, Any]]:
-        if PINS_FILE.is_file():
+        if self.pins_file.is_file():
             try:
-                data = json.loads(PINS_FILE.read_text(encoding="utf-8"))
+                data = json.loads(self.pins_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     return data
             except Exception:
@@ -63,7 +67,7 @@ class CacheManager:
     def _save_pins(self) -> None:
         with self._lock:
             snapshot = dict(self.pinned)
-        atomic_write_json(PINS_FILE, snapshot)
+        atomic_write_json(self.pins_file, snapshot)
 
     def set_paused(self, paused: bool) -> None:
         self._paused = paused
@@ -72,11 +76,10 @@ class CacheManager:
         self._stop_event.set()
 
     # ------------------------------------------------------------------
-    # Descubrimiento de rutas reales de caché VFS
+    # Descubrimiento de rutas reales de caché VFS de esta cuenta
     # ------------------------------------------------------------------
 
     def get_vfs_dirs(self) -> tuple[Path | None, Path | None]:
-        """Devuelve `(vfs_dir, vfs_meta_dir)` activos según `vfs/stats` o exploración local."""
         disk_cache = (self.engine.vfs_stats or {}).get("diskCache") or {}
         p_vfs = disk_cache.get("path")
         p_meta = disk_cache.get("pathMeta")
@@ -86,10 +89,14 @@ class CacheManager:
         base = Path(self.settings.cache_dir)
         vfs_root = base / "vfs"
         meta_root = base / "vfsMeta"
-        prefix = self.settings.remote_name
+        prefix = self.account.remote_name
         if meta_root.is_dir():
             candidates = sorted(
-                [d for d in meta_root.iterdir() if d.is_dir() and (d.name == prefix or d.name.startswith(f"{prefix}{{"))],
+                [
+                    d
+                    for d in meta_root.iterdir()
+                    if d.is_dir() and (d.name == prefix or d.name.startswith(f"{prefix}{{"))
+                ],
                 key=lambda d: d.stat().st_mtime,
                 reverse=True,
             )
@@ -99,7 +106,6 @@ class CacheManager:
         return None, None
 
     def get_effective_cache_usage(self) -> tuple[int, int]:
-        """Devuelve `(bytes_used, files_count)` usando `vfs/stats` o escaneo local ligero si está desmontado."""
         disk_cache = (self.engine.vfs_stats or {}).get("diskCache") or {}
         if "bytesUsed" in disk_cache:
             return int(disk_cache.get("bytesUsed", 0)), int(disk_cache.get("files", 0))
@@ -124,7 +130,6 @@ class CacheManager:
         return total_b, total_f
 
     def inspect_cached_file(self, rel_path: str) -> dict[str, Any]:
-        """Inspecciona el archivo JSON en `vfsMeta` sin tocar el montaje FUSE."""
         _, meta_dir = self.get_vfs_dirs()
         clean = rel_path.strip("/")
         if not meta_dir or not clean:
@@ -158,10 +163,10 @@ class CacheManager:
     def pin_paths(self, paths: list[str]) -> list[str]:
         added: list[str] = []
         for p in paths:
-            rel = _normalize_rel_path(p, self.settings.mount_dir)
+            rel = _normalize_rel_path(p, self.account.mount_dir)
             if not rel:
                 continue
-            full = Path(self.settings.mount_dir) / rel
+            full = Path(self.account.mount_dir) / rel
             is_dir = full.is_dir() if self.engine.state in (STATE_MOUNTED, STATE_SYNCING) else False
             with self._lock:
                 self.pinned[rel] = {
@@ -174,7 +179,6 @@ class CacheManager:
             self._job_queue.put(rel)
 
         self._save_pins()
-        self.write_runtime_state()
         self._invalidate_nautilus_paths(paths)
         if self.on_change:
             self.on_change()
@@ -183,18 +187,16 @@ class CacheManager:
     def unpin_only(self, paths: list[str]) -> None:
         with self._lock:
             for p in paths:
-                rel = _normalize_rel_path(p, self.settings.mount_dir)
+                rel = _normalize_rel_path(p, self.account.mount_dir)
                 self.pinned.pop(rel, None)
                 self.hydrating.pop(rel, None)
         self._save_pins()
-        self.write_runtime_state()
         self._invalidate_nautilus_paths(paths)
         if self.on_change:
             self.on_change()
 
     def evict_paths(self, paths: list[str]) -> tuple[bool, str]:
-        """Desfija y libera espacio local de forma segura (verificando que no haya cambios sin subir)."""
-        rels = [_normalize_rel_path(p, self.settings.mount_dir) for p in paths]
+        rels = [_normalize_rel_path(p, self.account.mount_dir) for p in paths]
         rels = [r for r in rels if r]
         if not rels:
             return False, "No se especificaron rutas válidas dentro de Google Drive."
@@ -204,7 +206,6 @@ class CacheManager:
             self.unpin_only(paths)
             return True, "Elementos desfijados (no ocupaban caché local)."
 
-        # Recopilar todos los archivos en caché afectados y comprobar si alguno está Dirty
         targets_vfs: list[Path] = []
         targets_meta: list[Path] = []
 
@@ -214,7 +215,7 @@ class CacheManager:
             if m_target.is_file():
                 info = self.inspect_cached_file(rel)
                 if info["dirty"]:
-                    return False, f"«{rel}» tiene cambios locales pendientes de subir a Google Drive."
+                    return False, f"«{rel}» tiene cambios locales pendientes de subir."
                 targets_meta.append(m_target)
                 targets_vfs.append(v_target)
             elif m_target.is_dir():
@@ -227,23 +228,21 @@ class CacheManager:
                         targets_meta.append(sub_meta)
                         targets_vfs.append(vfs_dir / sub_rel)
 
-        # Desfijar siempre
         with self._lock:
             for rel in rels:
                 self.pinned.pop(rel, None)
                 self.hydrating.pop(rel, None)
-                # También desfijar hijos si era una carpeta
                 children = [k for k in self.pinned if k.startswith(rel + "/")]
                 for ch in children:
                     self.pinned.pop(ch, None)
         self._save_pins()
 
         if not targets_meta and not targets_vfs:
-            self.write_runtime_state()
             self._invalidate_nautilus_paths(paths)
+            if self.on_change:
+                self.on_change()
             return True, "Marcado como solo en la nube."
 
-        # Verificar que no haya subidas activas antes de desmontar limpiamente
         disk_cache = (self.engine.vfs_stats or {}).get("diskCache") or {}
         uploads_busy = int(disk_cache.get("uploadsInProgress", 0)) + int(disk_cache.get("uploadsQueued", 0))
         was_mounted = self.engine.state in (STATE_MOUNTED, STATE_SYNCING)
@@ -251,7 +250,8 @@ class CacheManager:
         if was_mounted and uploads_busy > 0:
             with self._lock:
                 self.pending_evictions.update(rels)
-            self.write_runtime_state()
+            if self.on_change:
+                self.on_change()
             return True, "Desfijado; el espacio se liberará al terminar las subidas en curso."
 
         if was_mounted:
@@ -259,11 +259,9 @@ class CacheManager:
             if not unmounted:
                 with self._lock:
                     self.pending_evictions.update(rels)
-                self.write_runtime_state()
-                return (
-                    True,
-                    "Desfijado; hay un archivo abierto en uso, el espacio se liberará al cerrarlo.",
-                )
+                if self.on_change:
+                    self.on_change()
+                return True, "Desfijado; hay un archivo en uso, se liberará al cerrarlo."
 
         freed_bytes = 0
         for vf in targets_vfs:
@@ -280,29 +278,25 @@ class CacheManager:
             except OSError:
                 pass
 
+        self._local_stats_cache = (0.0, 0, 0)
         if was_mounted:
             self.engine.start_mount()
 
-        self.write_runtime_state()
         self._invalidate_nautilus_paths(paths)
         if self.on_change:
             self.on_change()
         return True, f"Espacio liberado en disco ({freed_bytes // (1024 * 1024)} MB)."
 
     def clear_unpinned_cache(self) -> tuple[bool, str]:
-        """Elimina de la caché local todos los archivos que no estén fijados ni pendientes de subir."""
         vfs_dir, meta_dir = self.get_vfs_dirs()
         if not vfs_dir or not meta_dir or not meta_dir.is_dir():
-            return True, "La caché local ya está vacía."
+            return True, "La caché local de esta cuenta ya está vacía."
 
         with self._lock:
             pinned_keys = list(self.pinned.keys())
 
         def _is_pinned(rel: str) -> bool:
-            for pk in pinned_keys:
-                if rel == pk or rel.startswith(pk + "/"):
-                    return True
-            return False
+            return any(rel == pk or rel.startswith(pk + "/") for pk in pinned_keys)
 
         to_evict_meta: list[Path] = []
         to_evict_vfs: list[Path] = []
@@ -312,19 +306,17 @@ class CacheManager:
             rel = str(mf.relative_to(meta_dir))
             if _is_pinned(rel):
                 continue
-            info = self.inspect_cached_file(rel)
-            if info["dirty"]:
+            if self.inspect_cached_file(rel)["dirty"]:
                 continue
             to_evict_meta.append(mf)
             to_evict_vfs.append(vfs_dir / rel)
 
         if not to_evict_meta:
-            return True, "No hay archivos temporales que limpiar (solo elementos fijados o vacíos)."
+            return True, "No hay archivos temporales que limpiar en esta cuenta."
 
         was_mounted = self.engine.state in (STATE_MOUNTED, STATE_SYNCING)
-        if was_mounted:
-            if not self.engine.stop_mount(lazy_unmount=False):
-                return False, "Cierra los archivos abiertos en ~/Google Drive antes de vaciar la caché."
+        if was_mounted and not self.engine.stop_mount(lazy_unmount=False):
+            return False, f"Cierra los archivos abiertos en {self.account.mount_dir} antes de vaciar la caché."
 
         freed = 0
         for vf in to_evict_vfs:
@@ -341,16 +333,16 @@ class CacheManager:
             except OSError:
                 pass
 
+        self._local_stats_cache = (0.0, 0, 0)
         if was_mounted:
             self.engine.start_mount()
 
-        self.write_runtime_state()
         if self.on_change:
             self.on_change()
         return True, f"Caché temporal liberada ({freed / (1024 * 1024):.1f} MB)."
 
     # ------------------------------------------------------------------
-    # Hilo de hidratación en segundo plano para elementos fijados
+    # Hilo de hidratación en segundo plano
     # ------------------------------------------------------------------
 
     def enqueue_all_pinned(self) -> None:
@@ -366,7 +358,6 @@ class CacheManager:
             except queue.Empty:
                 continue
 
-            # Esperar a que el montaje esté activo y no pausado
             while not self._stop_event.is_set():
                 if not self._paused and self.engine.state in (STATE_MOUNTED, STATE_SYNCING):
                     break
@@ -375,11 +366,10 @@ class CacheManager:
             with self._lock:
                 if rel not in self.pinned:
                     continue
-
             self._hydrate_item(rel)
 
     def _hydrate_item(self, rel: str) -> None:
-        target = Path(self.settings.mount_dir) / rel
+        target = Path(self.account.mount_dir) / rel
         if not target.exists():
             return
 
@@ -404,7 +394,6 @@ class CacheManager:
         done_bytes = 0
         with self._lock:
             self.hydrating[rel] = {"done": 0, "total": total_bytes, "current": rel}
-        self.write_runtime_state()
         if self.on_change:
             self.on_change()
 
@@ -415,7 +404,7 @@ class CacheManager:
             with self._lock:
                 if rel not in self.pinned:
                     break
-            f_rel = _normalize_rel_path(str(f), self.settings.mount_dir)
+            f_rel = _normalize_rel_path(str(f), self.account.mount_dir)
             info = self.inspect_cached_file(f_rel)
             if info["fully_cached"] and info["total_size"] > 0:
                 done_bytes += info["total_size"]
@@ -448,34 +437,31 @@ class CacheManager:
                 self.pinned[rel]["hydrated"] = True
 
         self._save_pins()
-        self.write_runtime_state()
         self._invalidate_nautilus_paths([str(target)])
         if self.on_change:
             self.on_change()
 
     # ------------------------------------------------------------------
-    # Sincronización instantánea de estado con extensión Nautilus
+    # Snapshot de estado para Nautilus multicuenta
     # ------------------------------------------------------------------
 
-    def write_runtime_state(self) -> None:
+    def build_mount_state_dict(self) -> dict[str, Any]:
         vfs_dir, meta_dir = self.get_vfs_dirs()
         transferring = [
             t.get("name", "")
             for t in (self.engine.stats.get("transferring") or [])
             if t.get("name")
         ]
-        queued = [
-            q.get("name", "")
-            for q in (self.engine.vfs_queue or [])
-            if q.get("name")
-        ]
+        queued = [q.get("name", "") for q in (self.engine.vfs_queue or []) if q.get("name")]
         with self._lock:
             pinned_map = {k: bool(v.get("hydrated")) for k, v in self.pinned.items()}
             hydrating_keys = list(self.hydrating.keys())
 
-        payload = {
-            "updated_at": time.time(),
-            "mount_dir": self.settings.mount_dir,
+        return {
+            "account_id": self.account.id,
+            "label": self.account.short_title,
+            "email": self.account.email,
+            "mount_dir": self.account.mount_dir,
             "state": self.engine.state,
             "vfs_dir": str(vfs_dir) if vfs_dir else "",
             "vfs_meta_dir": str(meta_dir) if meta_dir else "",
@@ -484,18 +470,13 @@ class CacheManager:
             "transferring": transferring,
             "queued": queued,
         }
-        try:
-            atomic_write_json(RUNTIME_STATE_FILE, payload)
-        except Exception:
-            pass
 
     def _invalidate_nautilus_paths(self, paths: list[str]) -> None:
-        """Toca suavemente el mtime de metadatos o dispara evento Gio para refrescar emblemas."""
         _, meta_dir = self.get_vfs_dirs()
         if not meta_dir:
             return
         for p in paths:
-            rel = _normalize_rel_path(p, self.settings.mount_dir)
+            rel = _normalize_rel_path(p, self.account.mount_dir)
             if not rel:
                 continue
             mf = meta_dir / rel

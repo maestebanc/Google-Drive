@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Google Drive
+GenericName=Cliente de Google Drive para Linux
+Comment=Unidad virtual, caché sin conexión y panel de control de Google Drive
+Exec=/home/maec/.local/bin/gdrive-desktop
+Icon=io.github.maec.GoogleDriveLinux
+Terminal=false
+Categories=Network;FileTransfer;Utility;GTK;GNOME;
+Keywords=Google;Drive;Cloud;Sync;Nube;Rclone;
+StartupNotify=true
+StartupWMClass=io.github.maec.GoogleDriveLinux
+Actions=OpenFolder;Reconnect;
+
+[Desktop Action OpenFolder]
+Name=Abrir carpeta Google Drive
+Exec=xdg-open "/home/maec/Google Drive"
+
+[Desktop Action Reconnect]
+Name=Reconectar cuenta de Google
+Exec=/home/maec/.local/bin/gdrive-desktop --reconnect

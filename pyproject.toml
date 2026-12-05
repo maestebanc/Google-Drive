@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gdrive-desktop"
+version = "1.0.0"
+description = "Cliente nativo de Google Drive para Linux (GNOME / GTK4 / Libadwaita / Nautilus)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "GPL-3.0-or-later"}
+authors = [
+    {name = "maec"}
+]
+
+[tool.setuptools.packages.find]
+include = ["gdrive_desktop*"]

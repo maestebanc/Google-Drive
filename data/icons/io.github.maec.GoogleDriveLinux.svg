@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f1f3f4"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)" stroke="#dadce0" stroke-width="2"/>
+  <!-- Google Drive triangle -->
+  <polygon points="48,28 80,28 108,76 76,76" fill="#fbbc04"/>
+  <polygon points="48,28 64,56 36,102 20,76" fill="#0f9d58"/>
+  <polygon points="36,102 92,102 108,76 52,76" fill="#4285f4"/>
+</svg>

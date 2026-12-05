@@ -333,6 +333,8 @@ class GDriveStatusNotifierItem(dbus.service.Object):
             "Title": dbus.String(title),
             "Status": dbus.String(status),
             "IconName": dbus.String(icon),
+            "IconPixmap": dbus.Array([], signature="(iiay)"),
+            "IconAccessibleDesc": dbus.String(title),
             "IconThemePath": dbus.String(str(DATA_DIR / "icons")),
             "Menu": dbus.ObjectPath("/MenuBar"),
             "ItemIsMenu": dbus.Boolean(True),
@@ -344,7 +346,7 @@ class GDriveStatusNotifierItem(dbus.service.Object):
         props = self._props()
         if name in props:
             return props[name]
-        raise dbus.exceptions.DBusException(f"Unknown property {name}")
+        return dbus.String("")
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
     def GetAll(self, _iface: str) -> Any:
@@ -380,6 +382,9 @@ class TrayController:
 
     def __init__(self, app: "GDriveApplication"):
         self.app = app
+        self._last_icon_sig: tuple[str, str, str] | None = None
+        self._last_menu_sig: tuple[Any, ...] | None = None
+
         dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
         self.bus = dbus.SessionBus()
         self._bus_name = dbus.service.BusName(
@@ -411,10 +416,23 @@ class TrayController:
 
     def refresh(self) -> None:
         try:
-            self.menu.revision += 1
-            self.menu.LayoutUpdated(self.menu.revision, 0)
-            self.sni.NewIcon()
-            self.sni.NewTitle()
+            props = self.sni._props()
+            icon_sig = (str(props["IconName"]), str(props["Title"]), str(props["Status"]))
+            if icon_sig != self._last_icon_sig:
+                prev_icon = self._last_icon_sig[0] if self._last_icon_sig else None
+                prev_title = self._last_icon_sig[1] if self._last_icon_sig else None
+                self._last_icon_sig = icon_sig
+                if icon_sig[0] != prev_icon:
+                    self.sni.NewIcon()
+                if icon_sig[1] != prev_title:
+                    self.sni.NewTitle()
+
+            items = self.menu._rebuild_items()
+            menu_sig = tuple((int(it[0]), str(it[1].get("label", "")), bool(it[1].get("enabled", True))) for it in items)
+            if menu_sig != self._last_menu_sig:
+                self._last_menu_sig = menu_sig
+                self.menu.revision += 1
+                self.menu.LayoutUpdated(self.menu.revision, 0)
         except Exception:
             pass
 

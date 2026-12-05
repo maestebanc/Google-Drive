@@ -45,7 +45,52 @@ OAUTH_ERROR_PATTERNS = (
 )
 
 AUTH_URL_RE = re.compile(r"(http://127\.0\.0\.1:\d+/auth\?[^\s]+)")
-TOKEN_JSON_RE = re.compile(r"--->\s*(\{.*?\})\s*<---End paste", re.DOTALL)
+PASTE_BLOCK_RE = re.compile(r"--->\s*(.+?)\s*<---End paste", re.DOTALL)
+
+
+def extract_token_from_authorize_output(output: str) -> str | None:
+    """Extrae el JSON del token OAuth tanto si rclone lo imprime en crudo como en base64 URL-safe."""
+    m = PASTE_BLOCK_RE.search(output)
+    if not m:
+        return None
+    raw_block = m.group(1).strip()
+    if not raw_block:
+        return None
+
+    def _unwrap(obj: Any) -> str | None:
+        if not isinstance(obj, dict):
+            return None
+        if "access_token" in obj:
+            return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        if "token" in obj:
+            inner = obj["token"]
+            if isinstance(inner, dict) and "access_token" in inner:
+                return json.dumps(inner, ensure_ascii=False, separators=(",", ":"))
+            if isinstance(inner, str):
+                parsed_inner = json.loads(inner)
+                if isinstance(parsed_inner, dict) and "access_token" in parsed_inner:
+                    return inner.strip()
+        return None
+
+    # Caso 1: JSON directo {...}
+    if raw_block.startswith("{"):
+        try:
+            return _unwrap(json.loads(raw_block))
+        except Exception:
+            return None
+
+    # Caso 2: Blob base64 URL-safe sin padding (formato por defecto de `rclone authorize <backend> <blob>`)
+    compact = "".join(raw_block.split())
+    padded = compact + ("=" * (-len(compact) % 4))
+    for decoder in (base64.urlsafe_b64decode, base64.b64decode):
+        try:
+            decoded_str = decoder(padded).decode("utf-8")
+            res = _unwrap(json.loads(decoded_str))
+            if res:
+                return res
+        except Exception:
+            continue
+    return None
 
 
 def _pick_free_port() -> int:
@@ -597,12 +642,18 @@ class RcloneEngine:
                 self._oauth_proc = proc
 
             collected: list[str] = []
+            in_secret_paste = False
             if proc.stdout:
                 for raw in proc.stdout:
                     line = raw.rstrip("\n")
                     collected.append(line)
-                    if line.strip():
-                        self._log(line.strip())
+                    stripped = line.strip()
+                    if "<---End paste" in stripped:
+                        in_secret_paste = False
+                    elif stripped and not in_secret_paste:
+                        self._log(stripped)
+                    if "--->" in stripped:
+                        in_secret_paste = True
                     m = AUTH_URL_RE.search(line)
                     if m and not self.auth_url:
                         self.auth_url = m.group(1)
@@ -619,11 +670,9 @@ class RcloneEngine:
                     self._oauth_proc = None
 
             full_out = "\n".join(collected)
-            tok_match = TOKEN_JSON_RE.search(full_out)
-            if rc == 0 and tok_match:
-                token_json = tok_match.group(1).strip()
+            token_json = extract_token_from_authorize_output(full_out)
+            if rc == 0 and token_json:
                 try:
-                    json.loads(token_json)  # Validar JSON antes de guardar
                     update_rclone_remote_keys(
                         self.settings.rclone_config,
                         self.settings.remote_name,

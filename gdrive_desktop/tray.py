@@ -260,28 +260,22 @@ class GDriveStatusNotifierItem(dbus.service.Object):
     def _props(self) -> dict[str, Any]:
         eng = self.controller.app.engine
         st = eng.state
-        speed = (eng.stats or {}).get("speed") or 0.0
         hydrating_cnt = len(self.controller.app.cache_manager.hydrating)
 
         if st in (STATE_AUTH_REQUIRED, STATE_ERROR):
             icon = "gdrive-tray-error"
-            label = "⚠️ Drive"
             status = "NeedsAttention"
         elif st in (STATE_SYNCING, STATE_STARTING, STATE_AUTH_IN_PROGRESS) or hydrating_cnt > 0:
             icon = "gdrive-tray-sync"
-            label = f"↻ {format_speed(speed)}" if speed > 1024 else "↻"
             status = "Active"
         elif st == STATE_PAUSED:
             icon = "gdrive-tray-paused"
-            label = "⏸"
             status = "Active"
         elif st == STATE_STOPPED:
             icon = "gdrive-tray-paused"
-            label = ""
             status = "Passive"
         else:
             icon = "gdrive-tray-ok"
-            label = ""
             status = "Active"
 
         return {
@@ -293,7 +287,7 @@ class GDriveStatusNotifierItem(dbus.service.Object):
             "IconThemePath": dbus.String(str(DATA_DIR / "icons")),
             "Menu": dbus.ObjectPath("/MenuBar"),
             "ItemIsMenu": dbus.Boolean(False),
-            "XAyatanaLabel": dbus.String(label),
+            "XAyatanaLabel": dbus.String(""),
         }
 
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")

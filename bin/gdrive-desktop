@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -14,6 +17,43 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gdrive_desktop.ipc import send_ipc_command
+
+
+def _ensure_graphical_env(wait_seconds: float = 15.0) -> None:
+    """Garantiza que WAYLAND_DISPLAY / DISPLAY estén presentes al arrancar temprano en la sesión."""
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        return
+
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            for line in (res.stdout or "").splitlines():
+                if line.startswith(("WAYLAND_DISPLAY=", "DISPLAY=", "XAUTHORITY=")):
+                    k, v = line.split("=", 1)
+                    if v:
+                        os.environ[k] = v
+        except Exception:
+            pass
+
+        if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+            return
+
+        socks = sorted(
+            s for s in glob.glob(os.path.join(runtime_dir, "wayland-*")) if not s.endswith(".lock")
+        )
+        if socks:
+            os.environ["WAYLAND_DISPLAY"] = os.path.basename(socks[0])
+            return
+
+        time.sleep(0.5)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,6 +129,8 @@ def main() -> int:
         else:
             send_ipc_command({"cmd": "open_ui", "account": args.account})
         return 0
+
+    _ensure_graphical_env(wait_seconds=15.0 if args.daemon else 2.0)
 
     from gdrive_desktop.app import GDriveApplication
 

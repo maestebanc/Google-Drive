@@ -57,6 +57,7 @@ if [ -f "$SYSTEMD_DIR/rclone-gdrive.service" ]; then
   systemctl --user reset-failed rclone-gdrive.service 2>/dev/null || true
 fi
 
+rm -f "$SYSTEMD_DIR/default.target.wants/gdrive-desktop.service"
 cp -f "$REPO_DIR/data/gdrive-desktop.service" "$SYSTEMD_DIR/gdrive-desktop.service"
 systemctl --user daemon-reload
 systemctl --user enable --now gdrive-desktop.service

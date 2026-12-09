@@ -196,7 +196,24 @@ class GDriveApplication(Adw.Application):
         self.present_main_window(open_add_dialog=self.open_add_wizard)
         self.open_add_wizard = False
 
+    def _ensure_gtk_ready(self) -> bool:
+        if Gtk.is_initialized() and Gdk.Display.get_default() is not None:
+            return True
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            w_sock = Path(runtime_dir) / "wayland-0"
+            if w_sock.exists():
+                os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+        if not os.environ.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+            os.environ["DISPLAY"] = ":0"
+        ok = Gtk.init_check()
+        if ok:
+            Adw.init()
+        return bool(ok and Gdk.Display.get_default() is not None)
+
     def present_main_window(self, open_add_dialog: bool = False) -> None:
+        if not self._ensure_gtk_ready():
+            return
         if self.window is None:
             win = GDriveWindow(self)
             win.connect("close-request", self._on_window_close_request)
@@ -429,6 +446,10 @@ class GDriveApplication(Adw.Application):
 
     def open_uri(self, uri: str) -> None:
         def _launch() -> bool:
+            if not self._ensure_gtk_ready():
+                self._launch_with_window_focus(uri, None)
+                return False
+
             # 1. Si nuestra ventana o diálogo ya tiene el foco en Wayland, transferir el token directamente
             active_win = self.get_active_window()
             if active_win is None and self.window and self.window.get_visible():
@@ -440,28 +461,31 @@ class GDriveApplication(Adw.Application):
 
             # 2. Si se invocó desde la bandeja superior sin ventana activa, crear una ventana puente 1x1
             #    para adquirir foco real de Wayland y emitir un XDG_ACTIVATION_TOKEN válido hacia Chrome/Nautilus
-            bridge = Gtk.Window(application=self)
-            bridge.set_default_size(1, 1)
-            bridge.set_decorated(False)
-            bridge.set_resizable(False)
-            fired = False
+            try:
+                bridge = Gtk.Window(application=self)
+                bridge.set_default_size(1, 1)
+                bridge.set_decorated(False)
+                bridge.set_resizable(False)
+                fired = False
 
-            def _fire_once() -> bool:
-                nonlocal fired
-                if fired:
+                def _fire_once() -> bool:
+                    nonlocal fired
+                    if fired:
+                        return False
+                    fired = True
+                    self._launch_with_window_focus(uri, bridge)
+                    GLib.timeout_add(180, lambda: (bridge.destroy(), False)[1])
                     return False
-                fired = True
-                self._launch_with_window_focus(uri, bridge)
-                GLib.timeout_add(180, lambda: (bridge.destroy(), False)[1])
-                return False
 
-            def _on_active_notify(w: Gtk.Window, _pspec: Any) -> None:
-                if w.is_active():
-                    _fire_once()
+                def _on_active_notify(w: Gtk.Window, _pspec: Any) -> None:
+                    if w.is_active():
+                        _fire_once()
 
-            bridge.connect("notify::is-active", _on_active_notify)
-            bridge.present()
-            GLib.timeout_add(160, _fire_once)
+                bridge.connect("notify::is-active", _on_active_notify)
+                bridge.present()
+                GLib.timeout_add(160, _fire_once)
+            except Exception:
+                self._launch_with_window_focus(uri, None)
             return False
 
         GLib.idle_add(_launch)

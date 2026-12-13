@@ -158,7 +158,7 @@ Name:           gdrive-desktop
 Version:        ${VERSION}
 Release:        ${RELEASE}
 Summary:        Cliente nativo multicuenta de Google Drive para Linux (GNOME / GTK4 / Nautilus)
-License:        Proprietary
+License:        MIT
 URL:            https://github.com/maestebanc/Google-Drive
 BuildArch:      noarch
 

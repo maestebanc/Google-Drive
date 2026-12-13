@@ -36,10 +36,13 @@ from .config import (
     format_bytes,
     format_speed,
     get_shared_custom_oauth_credentials,
+    install_static_rclone,
+    is_rclone_usable,
     list_rclone_drive_remotes,
     pick_next_accent_color,
     pins_file_for_account,
     remove_nautilus_bookmark,
+    save_app_oauth_credentials,
     slugify_remote_name,
     update_rclone_remote_keys,
 )
@@ -163,10 +166,8 @@ class GDriveApplication(Adw.Application):
             return active
         return next(iter(self.slots.values()), None)
 
-    def get_active_slot(self) -> AccountSlot:
-        slot = self.get_slot()
-        assert slot is not None
-        return slot
+    def get_active_slot(self) -> AccountSlot | None:
+        return self.get_slot()
 
     def select_active_account(self, account_id: str) -> None:
         if account_id in self.slots and self.settings.active_account_id != account_id:
@@ -178,7 +179,6 @@ class GDriveApplication(Adw.Application):
         if not path:
             return self.get_slot()
         norm_p = os.path.normpath(path)
-        # Ordenar por longitud de ruta descendente por seguridad
         ordered = sorted(self.slots.values(), key=lambda s: len(s.account.mount_dir), reverse=True)
         for s in ordered:
             norm_m = os.path.normpath(s.account.mount_dir)
@@ -187,8 +187,64 @@ class GDriveApplication(Adw.Application):
         return None
 
     # ------------------------------------------------------------------
-    # Ciclo de vida GLib / Adw.Application
+    # Auto-configuración de escritorio en primer arranque y ciclo GLib
     # ------------------------------------------------------------------
+
+    def _bootstrap_desktop_environment(self) -> None:
+        """Activa automáticamente la extensión de bandeja de GNOME, el servicio systemd y rclone si faltase."""
+        def _worker() -> None:
+            # 1. Activar extensión AppIndicator en GNOME Shell si está instalada pero desactivada
+            if shutil.which("gnome-extensions"):
+                try:
+                    res = subprocess.run(
+                        ["gnome-extensions", "list"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4.0,
+                        check=False,
+                    )
+                    installed_exts = set((res.stdout or "").splitlines())
+                    for candidate in (
+                        "appindicatorsupport@rgcjonas.gmail.com",
+                        "ubuntu-appindicators@ubuntu.com",
+                    ):
+                        if candidate in installed_exts:
+                            subprocess.run(
+                                ["gnome-extensions", "enable", candidate],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=4.0,
+                                check=False,
+                            )
+                            break
+                except Exception:
+                    pass
+
+            # 2. Habilitar inicio automático systemd --user si existe la unidad instalada
+            for unit_dir in (
+                HOME / ".config" / "systemd" / "user",
+                Path("/usr/lib/systemd/user"),
+            ):
+                if (unit_dir / "gdrive-desktop.service").is_file():
+                    subprocess.run(
+                        ["systemctl", "--user", "enable", "gdrive-desktop.service"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        check=False,
+                    )
+                    break
+
+            # 3. Descargar binario estático oficial de rclone si el sistema no dispone de él
+            if not is_rclone_usable(self.settings.rclone_bin):
+                try:
+                    new_bin = install_static_rclone()
+                    self.settings.rclone_bin = new_bin
+                    self.settings.save()
+                except Exception as exc:
+                    print(f"[bootstrap] No se pudo auto-instalar rclone: {exc}")
+
+        threading.Thread(target=_worker, name="desktop-bootstrap", daemon=True).start()
 
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
@@ -198,6 +254,7 @@ class GDriveApplication(Adw.Application):
         for sig in (signal.SIGTERM, signal.SIGINT):
             GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._on_unix_signal)
 
+        self._bootstrap_desktop_environment()
         self.ipc_server.start()
         try:
             self.tray = TrayController(self)
@@ -217,9 +274,11 @@ class GDriveApplication(Adw.Application):
             GLib.idle_add(self.trigger_oauth_reconnect)
 
     def do_activate(self) -> None:
-        if self.start_hidden and self.window is None:
+        # Si no hay ninguna cuenta aún en un equipo recién instalado, mostrar siempre la bienvenida
+        if self.start_hidden and self.window is None and len(self.slots) > 0:
             self.start_hidden = False
             return
+        self.start_hidden = False
         self.present_main_window(open_add_dialog=self.open_add_wizard)
         self.open_add_wizard = False
 
@@ -311,8 +370,10 @@ class GDriveApplication(Adw.Application):
         alias: str,
         reuse_custom_client: bool,
         on_complete: Callable[[bool, str], None],
+        custom_client_id: str = "",
+        custom_client_secret: str = "",
     ) -> Callable[[], None]:
-        """Inicia en segundo plano el flujo OAuth para añadir una nueva cuenta y devuelve función de cancelación."""
+        """Inicia en segundo plano el flujo OAuth para añadir una cuenta y devuelve función de cancelación."""
         proc_holder: list[subprocess.Popen[str]] = []
 
         def _cancel() -> None:
@@ -323,8 +384,18 @@ class GDriveApplication(Adw.Application):
                     pass
 
         def _worker() -> None:
-            cid, csec = ("", "")
-            if reuse_custom_client:
+            if not is_rclone_usable(self.settings.rclone_bin):
+                try:
+                    self.settings.rclone_bin = install_static_rclone()
+                    self.settings.save()
+                except Exception as exc:
+                    on_complete(False, f"No se pudo descargar rclone automáticamente: {exc}")
+                    return
+
+            cid, csec = (custom_client_id.strip(), custom_client_secret.strip())
+            if cid and csec:
+                save_app_oauth_credentials(cid, csec)
+            elif reuse_custom_client:
                 cid, csec = get_shared_custom_oauth_credentials(self.settings.rclone_config)
 
             ok, result = run_rclone_oauth_flow(
@@ -343,7 +414,6 @@ class GDriveApplication(Adw.Application):
             email = prof.get("email", "")
             disp_name = prof.get("display_name", "")
 
-            # Verificar si este correo ya estaba añadido
             if email:
                 for existing_slot in self.slots.values():
                     if existing_slot.account.email and existing_slot.account.email.lower() == email.lower():
@@ -357,19 +427,24 @@ class GDriveApplication(Adw.Application):
                         on_complete(True, f"Sesión renovada para la cuenta existente ({email})")
                         return
 
-            chosen_label = alias.strip() or (email.split("@")[0] if email else disp_name) or "Cuenta 2"
-            folder_tag = _sanitize_folder_suffix(alias.strip() or email or disp_name or chosen_label)
-
-            base_mount = HOME / f"Google Drive ({folder_tag})"
-            mount_candidate = base_mount
-            n = 2
+            is_first_account = len(self.slots) == 0
             existing_mounts = {os.path.normpath(a.mount_dir) for a in self.settings.accounts}
-            while os.path.normpath(str(mount_candidate)) in existing_mounts:
-                mount_candidate = HOME / f"Google Drive ({folder_tag} {n})"
-                n += 1
-
             existing_remotes = set(list_rclone_drive_remotes(self.settings.rclone_config)) | set(self.slots.keys())
-            remote_name = slugify_remote_name(chosen_label, existing_remotes)
+
+            if is_first_account and not alias.strip():
+                chosen_label = "Principal"
+                mount_candidate = HOME / "Google Drive"
+                remote_name = "gdrive" if "gdrive" not in existing_remotes else slugify_remote_name("principal", existing_remotes)
+            else:
+                chosen_label = alias.strip() or (email.split("@")[0] if email else disp_name) or "Principal"
+                folder_tag = _sanitize_folder_suffix(alias.strip() or email or disp_name or chosen_label)
+                base_mount = HOME / f"Google Drive ({folder_tag})"
+                mount_candidate = base_mount
+                n = 2
+                while os.path.normpath(str(mount_candidate)) in existing_mounts:
+                    mount_candidate = HOME / f"Google Drive ({folder_tag} {n})"
+                    n += 1
+                remote_name = slugify_remote_name(chosen_label, existing_remotes)
 
             kv: dict[str, str] = {
                 "type": "drive",
@@ -407,13 +482,13 @@ class GDriveApplication(Adw.Application):
                     self.window.sync_settings_inputs()
                     self.window.refresh_all()
                 self.send_desktop_notification(
-                    "✓ Nueva cuenta añadida",
-                    f"«{new_acc.display_title}» montada en {new_acc.mount_dir}",
+                    "Cuenta conectada",
+                    f"{new_acc.display_title} montada en {new_acc.mount_dir}",
                 )
                 return False
 
             GLib.idle_add(_register_on_main)
-            on_complete(True, f"Cuenta «{new_acc.display_title}» añadida en {mount_candidate.name}")
+            on_complete(True, f"Cuenta «{new_acc.display_title}» lista en {mount_candidate.name}")
 
         threading.Thread(target=_worker, name="add-account-oauth", daemon=True).start()
         return _cancel
@@ -685,8 +760,16 @@ class GDriveApplication(Adw.Application):
             GLib.idle_add(self.present_main_window, False)
             return {"ok": True}
 
+        if cmd == "open_folder":
+            slot = self.get_slot(req_acc)
+            if slot:
+                GLib.idle_add(self.open_mount_folder, slot.account.id)
+            else:
+                GLib.idle_add(self.present_main_window, False)
+            return {"ok": True}
+
         if cmd == "add_account":
-            GLib.idle_add(self.present_main_window, True)
+            GLib.idle_add(self.present_main_window, len(self.slots) > 0)
             return {"ok": True}
 
         if cmd == "reconnect":
@@ -695,6 +778,8 @@ class GDriveApplication(Adw.Application):
                 GLib.idle_add(self.select_active_account, slot.account.id)
                 GLib.idle_add(self.present_main_window, False)
                 GLib.idle_add(self.trigger_oauth_reconnect, slot.account.id)
+            else:
+                GLib.idle_add(self.present_main_window, False)
             return {"ok": True}
 
         if cmd == "pin":

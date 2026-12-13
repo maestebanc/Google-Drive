@@ -22,10 +22,17 @@ for _ver in ("4.1", "4.0"):
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, GObject, Nautilus
 
+import shutil
+
 HOME = Path.home()
 STATE_FILE = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "gdrive-desktop" / "runtime_state.json"
 SOCK_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/gdrive-desktop-{os.getuid()}")) / "gdrive-desktop.sock"
-CLI_BIN = HOME / ".local" / "bin" / "gdrive-desktop"
+_LOCAL_CLI = HOME / ".local" / "bin" / "gdrive-desktop"
+CLI_BIN = (
+    _LOCAL_CLI
+    if _LOCAL_CLI.is_file()
+    else Path(shutil.which("gdrive-desktop") or "/usr/bin/gdrive-desktop")
+)
 DEFAULT_MOUNT_DIR = str(HOME / "Google Drive")
 
 

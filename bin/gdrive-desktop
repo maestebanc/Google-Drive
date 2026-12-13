@@ -13,8 +13,13 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _pkg_root in (
+    REPO_ROOT,
+    Path("/usr/share/gdrive-desktop"),
+    Path.home() / ".local" / "share" / "gdrive-desktop",
+):
+    if (_pkg_root / "gdrive_desktop").is_dir() and str(_pkg_root) not in sys.path:
+        sys.path.insert(0, str(_pkg_root))
 
 from gdrive_desktop.ipc import send_ipc_command
 
@@ -62,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Cliente nativo multicuenta de Google Drive para Linux (GNOME / GTK4 / Nautilus)",
     )
     p.add_argument("--daemon", action="store_true", help="Iniciar en segundo plano (bandeja + montajes FUSE)")
+    p.add_argument("--open-folder", action="store_true", help="Abrir carpeta de la cuenta activa en Nautilus")
     p.add_argument("--add-account", action="store_true", help="Abrir asistente para vincular otra cuenta de Google")
     p.add_argument("--account", metavar="CUENTA", help="ID, etiqueta o correo de la cuenta objetivo")
     p.add_argument("--reconnect", action="store_true", help="Iniciar flujo OAuth para reconectar cuenta")
@@ -122,7 +128,9 @@ def main() -> int:
     if ping.get("ok"):
         if args.daemon:
             return 0
-        if args.add_account:
+        if args.open_folder:
+            send_ipc_command({"cmd": "open_folder", "account": args.account})
+        elif args.add_account:
             send_ipc_command({"cmd": "add_account"})
         elif args.reconnect:
             send_ipc_command({"cmd": "reconnect", "account": args.account})
@@ -137,7 +145,7 @@ def main() -> int:
     app = GDriveApplication(
         start_hidden=args.daemon,
         auto_reconnect=args.reconnect,
-        open_add_wizard=args.add_account,
+        open_add_wizard=args.add_account and not args.open_folder,
     )
     return app.run([])
 

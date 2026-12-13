@@ -330,6 +330,14 @@ class GDriveDBusMenu(dbus.service.Object):
         slots = list(self.controller.app.slots.values())
         items: list[tuple[Any, ...]] = []
 
+        if not slots:
+            self._actions[10] = ("open_panel", "")
+            items.append(self._item(10, "Configurar primera cuenta…", icon_kind="add"))
+            items.append(self._sep(9004))
+            self._actions[9005] = ("quit", "")
+            items.append(self._item(9005, "Salir", icon_kind="power"))
+            return items
+
         for idx, slot in enumerate(slots, start=1):
             if idx > 1:
                 items.append(self._sep(idx * 100))
@@ -447,7 +455,11 @@ class GDriveStatusNotifierItem(dbus.service.Object):
         states = [s.engine.state for s in slots]
         any_hydrating = any(bool(s.cache_manager.hydrating) for s in slots)
 
-        if any(st in (STATE_AUTH_REQUIRED, STATE_ERROR) for st in states):
+        if not slots:
+            icon = "gdrive-tray-paused"
+            status = "Active"
+            title = "Google Drive — Pendiente de configurar"
+        elif any(st in (STATE_AUTH_REQUIRED, STATE_ERROR) for st in states):
             icon = "gdrive-tray-error"
             status = "NeedsAttention"
             title = "Google Drive — Atención requerida"

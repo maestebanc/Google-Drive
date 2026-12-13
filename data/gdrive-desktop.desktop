@@ -14,7 +14,7 @@ Actions=OpenFolder;AddAccount;Reconnect;
 
 [Desktop Action OpenFolder]
 Name=Abrir carpeta Google Drive
-Exec=xdg-open "@HOME@/Google Drive"
+Exec=@HOME@/.local/bin/gdrive-desktop --open-folder
 
 [Desktop Action AddAccount]
 Name=Añadir otra cuenta de Google

@@ -18,14 +18,23 @@ from typing import Any
 APP_ID = "io.github.maec.GoogleDriveLinux"
 HOME = Path.home()
 
+import platform
+import zipfile
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+_CANDIDATE_DATA = [
+    PROJECT_ROOT / "data",
+    Path("/usr/share/gdrive-desktop/data"),
+    HOME / ".local" / "share" / "gdrive-desktop" / "data",
+]
+DATA_DIR = next((d for d in _CANDIDATE_DATA if d.is_dir()), PROJECT_ROOT / "data")
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "gdrive-desktop"
 STATE_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "gdrive-desktop"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/gdrive-desktop-{os.getuid()}"))
 
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
+OAUTH_CLIENT_FILE = CONFIG_DIR / "oauth_client.json"
 PINS_FILE = STATE_DIR / "pins.json"
 RUNTIME_STATE_FILE = STATE_DIR / "runtime_state.json"
 SOCKET_PATH = RUNTIME_DIR / "gdrive-desktop.sock"
@@ -33,11 +42,55 @@ GTK_BOOKMARKS_FILE = HOME / ".config" / "gtk-3.0" / "bookmarks"
 
 
 def detect_rclone_binary() -> str:
-    local_bin = HOME / ".local" / "bin" / "rclone"
-    if local_bin.is_file() and os.access(local_bin, os.X_OK):
-        return str(local_bin)
+    candidates = [
+        STATE_DIR / "bin" / "rclone",
+        Path("/usr/lib/gdrive-desktop/bin/rclone"),
+        HOME / ".local" / "bin" / "rclone",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
     found = shutil.which("rclone")
-    return found or str(local_bin)
+    return found or str(STATE_DIR / "bin" / "rclone")
+
+
+def is_rclone_usable(rclone_bin: str | None = None) -> bool:
+    target = Path(rclone_bin or detect_rclone_binary())
+    return target.is_file() and os.access(target, os.X_OK)
+
+
+def install_static_rclone() -> str:
+    """Descarga e instala automáticamente el binario estático oficial de rclone en ~/.local/share/gdrive-desktop/bin."""
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        arch = "amd64"
+    elif machine in ("aarch64", "arm64"):
+        arch = "arm64"
+    else:
+        raise RuntimeError(f"Arquitectura no soportada para descarga automática de rclone: {machine}")
+
+    url = f"https://downloads.rclone.org/rclone-current-linux-{arch}.zip"
+    dest_dir = STATE_DIR / "bin"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_bin = dest_dir / "rclone"
+
+    with tempfile.TemporaryDirectory(prefix="gdrive-rclone-") as tmpd:
+        zip_path = Path(tmpd) / "rclone.zip"
+        urllib.request.urlretrieve(url, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            rclone_member = next(
+                (n for n in zf.namelist() if n.endswith("/rclone") and not n.endswith("/")),
+                None,
+            )
+            if not rclone_member:
+                raise RuntimeError("El archivo descargado de rclone no contiene el binario esperado.")
+            tmp_bin = Path(tmpd) / "rclone_bin"
+            with zf.open(rclone_member) as src, open(tmp_bin, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, dest_bin)
+
+    return str(dest_bin)
 
 
 def pins_file_for_account(account_id: str) -> Path:
@@ -181,12 +234,12 @@ class Settings:
                 raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
                 accounts_raw = raw.get("accounts")
                 accounts: list[AccountConfig] = []
-                if isinstance(accounts_raw, list) and accounts_raw:
+                if isinstance(accounts_raw, list):
                     acc_fields = set(AccountConfig.__dataclass_fields__.keys())
                     for item in accounts_raw:
                         if isinstance(item, dict):
                             accounts.append(AccountConfig(**{k: v for k, v in item.items() if k in acc_fields}))
-                else:
+                elif "remote_name" in raw:
                     rem = raw.get("remote_name", "gdrive")
                     mdir = raw.get("mount_dir", str(HOME / "Google Drive"))
                     accounts.append(
@@ -205,6 +258,8 @@ class Settings:
                 top_fields = {f for f in cls.__dataclass_fields__ if f != "accounts"}
                 filtered = {k: v for k, v in raw.items() if k in top_fields}
                 inst = cls(**filtered, accounts=accounts)
+                if not is_rclone_usable(inst.rclone_bin):
+                    inst.rclone_bin = detect_rclone_binary()
                 inst._ensure_distinct_colors()
                 if not any(a.id == inst.active_account_id for a in inst.accounts) and inst.accounts:
                     inst.active_account_id = inst.accounts[0].id
@@ -213,8 +268,29 @@ class Settings:
             except Exception:
                 pass
 
-        default_acc = AccountConfig(accent_color="blue")
-        s = cls(active_account_id=default_acc.id, accounts=[default_acc])
+        # Primer arranque en un equipo nuevo: importar remotos Drive si ya existen en rclone.conf;
+        # si el equipo está completamente limpio, iniciar con `accounts=[]` (pantalla de bienvenida)
+        default_conf = HOME / ".config" / "rclone" / "rclone.conf"
+        discovered: list[AccountConfig] = []
+        existing_rems = list_rclone_drive_remotes(default_conf)
+        for idx, rem in enumerate(existing_rems):
+            mdir = str(HOME / "Google Drive") if idx == 0 else str(HOME / f"Google Drive ({rem})")
+            lbl = "Principal" if idx == 0 else rem
+            discovered.append(
+                AccountConfig(
+                    id=rem,
+                    label=lbl,
+                    remote_name=rem,
+                    mount_dir=mdir,
+                    enabled=True,
+                )
+            )
+
+        s = cls(
+            active_account_id=discovered[0].id if discovered else "",
+            accounts=discovered,
+        )
+        s._ensure_distinct_colors()
         s.save()
         return s
 
@@ -331,14 +407,44 @@ def list_rclone_drive_remotes(conf_path: str | Path) -> list[str]:
 
 
 def get_shared_custom_oauth_credentials(conf_path: str | Path) -> tuple[str, str]:
-    """Busca un `client_id` y `client_secret` propios ya configurados en cualquier remoto Drive."""
+    """Busca `client_id` y `client_secret` en rclone.conf, archivos de configuración o variables de entorno."""
     for rem in list_rclone_drive_remotes(conf_path):
         cfg = read_rclone_remote(conf_path, rem)
         cid = cfg.get("client_id", "").strip()
         csec = cfg.get("client_secret", "").strip()
         if cid and csec:
             return cid, csec
+
+    for candidate in (
+        OAUTH_CLIENT_FILE,
+        Path("/etc/gdrive-desktop/oauth_client.json"),
+        DATA_DIR / "oauth_client.json",
+    ):
+        if candidate.is_file():
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                cid = str(raw.get("client_id") or "").strip()
+                csec = str(raw.get("client_secret") or "").strip()
+                if cid and csec:
+                    return cid, csec
+            except Exception:
+                pass
+
+    env_id = os.environ.get("GDRIVE_DESKTOP_CLIENT_ID", "").strip()
+    env_sec = os.environ.get("GDRIVE_DESKTOP_CLIENT_SECRET", "").strip()
+    if env_id and env_sec:
+        return env_id, env_sec
     return "", ""
+
+
+def save_app_oauth_credentials(client_id: str, client_secret: str) -> None:
+    """Guarda credenciales OAuth por defecto para el usuario actual con permisos 0600."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(OAUTH_CLIENT_FILE, {"client_id": client_id.strip(), "client_secret": client_secret.strip()})
+    try:
+        os.chmod(OAUTH_CLIENT_FILE, 0o600)
+    except OSError:
+        pass
 
 
 def update_rclone_remote_keys(conf_path: str | Path, remote_name: str, updates: dict[str, str]) -> None:

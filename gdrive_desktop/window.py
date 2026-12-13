@@ -267,7 +267,7 @@ class AddAccountDialog(Adw.Window):
         super().__init__(transient_for=parent, modal=True, title="Añadir cuenta de Google Drive")
         self.parent_win = parent
         self.app_ref = app
-        self.set_default_size(480, 390)
+        self.set_default_size(500, 420)
         self._cancel_cb = None
 
         tb = Adw.ToolbarView()
@@ -277,30 +277,57 @@ class AddAccountDialog(Adw.Window):
         page = Adw.PreferencesPage()
         tb.set_content(page)
 
+        is_first = len(app.slots) == 0
         grp = Adw.PreferencesGroup(
-            title="Nueva unidad de Google Drive",
-            description="Se montará en paralelo con un color distintivo propio.",
+            title="Conectar cuenta de Google Drive" if is_first else "Nueva unidad de Google Drive",
+            description=(
+                "Se montará directamente en tu carpeta personal con acceso desde Nautilus."
+                if is_first
+                else "Se montará en paralelo con un color distintivo propio."
+            ),
         )
 
-        self.entry_alias = Adw.EntryRow(title="Etiqueta opcional (ej. Trabajo, UOC)")
+        self.entry_alias = Adw.EntryRow(
+            title=(
+                "Etiqueta opcional (vacío = ~/Google Drive)"
+                if is_first
+                else "Etiqueta opcional (ej. Trabajo, UOC)"
+            )
+        )
         self.entry_alias.connect("changed", self._update_preview)
         grp.add(self.entry_alias)
 
+        default_preview = f"{HOME}/Google Drive" if is_first else f"{HOME}/Google Drive (correo de la cuenta)"
         self.row_preview = Adw.ActionRow(
             title="Carpeta de montaje",
-            subtitle=GLib.markup_escape_text(f"{HOME}/Google Drive (correo de la cuenta)"),
+            subtitle=GLib.markup_escape_text(default_preview),
         )
         self.row_preview.add_prefix(Gtk.Image.new_from_icon_name("folder-symbolic"))
         grp.add(self.row_preview)
 
         cid, _ = get_shared_custom_oauth_credentials(app.settings.rclone_config)
-        self.switch_reuse_client = Adw.SwitchRow(
-            title="Reutilizar Client ID propio de Google Cloud",
-            subtitle="Evita crear otro proyecto OAuth en Google Cloud Console",
-        )
-        self.switch_reuse_client.set_active(bool(cid))
-        self.switch_reuse_client.set_sensitive(bool(cid))
-        grp.add(self.switch_reuse_client)
+        self._has_saved_client = bool(cid)
+        self.switch_reuse_client: Adw.SwitchRow | None = None
+        self.entry_custom_cid: Adw.EntryRow | None = None
+        self.entry_custom_csec: Adw.PasswordEntryRow | None = None
+
+        if self._has_saved_client:
+            self.switch_reuse_client = Adw.SwitchRow(
+                title="Reutilizar Client ID propio de Google Cloud",
+                subtitle="Usa las credenciales OAuth propias ya guardadas en este equipo",
+            )
+            self.switch_reuse_client.set_active(True)
+            grp.add(self.switch_reuse_client)
+        else:
+            exp = Adw.ExpanderRow(
+                title="Usar Client ID propio de Google Cloud (Opcional)",
+                subtitle="Recomendado para evitar límites compartidos; se guardará para futuras cuentas",
+            )
+            self.entry_custom_cid = Adw.EntryRow(title="Client ID")
+            self.entry_custom_csec = Adw.PasswordEntryRow(title="Client Secret")
+            exp.add_row(self.entry_custom_cid)
+            exp.add_row(self.entry_custom_csec)
+            grp.add(exp)
 
         self.row_action = Adw.ActionRow(
             title="Autorización en el navegador",
@@ -326,14 +353,26 @@ class AddAccountDialog(Adw.Window):
 
     def _update_preview(self, _entry: Adw.EntryRow) -> None:
         alias = self.entry_alias.get_text().strip()
-        suffix = alias if alias else "correo de la cuenta"
-        self.row_preview.set_subtitle(GLib.markup_escape_text(f"{HOME}/Google Drive ({suffix})"))
+        if len(self.app_ref.slots) == 0 and not alias:
+            target = f"{HOME}/Google Drive"
+        else:
+            suffix = alias if alias else "correo de la cuenta"
+            target = f"{HOME}/Google Drive ({suffix})"
+        self.row_preview.set_subtitle(GLib.markup_escape_text(target))
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         alias = self.entry_alias.get_text().strip()
-        reuse = self.switch_reuse_client.get_active()
+        reuse = self.switch_reuse_client.get_active() if self.switch_reuse_client else True
+        custom_cid = self.entry_custom_cid.get_text().strip() if self.entry_custom_cid else ""
+        custom_csec = self.entry_custom_csec.get_text().strip() if self.entry_custom_csec else ""
+
         self.entry_alias.set_sensitive(False)
-        self.switch_reuse_client.set_sensitive(False)
+        if self.switch_reuse_client:
+            self.switch_reuse_client.set_sensitive(False)
+        if self.entry_custom_cid:
+            self.entry_custom_cid.set_sensitive(False)
+        if self.entry_custom_csec:
+            self.entry_custom_csec.set_sensitive(False)
         self.btn_start.set_sensitive(False)
         self.btn_start.set_label("Autorizando…")
         self.spinner.start()
@@ -346,6 +385,12 @@ class AddAccountDialog(Adw.Window):
                 self.destroy()
             else:
                 self.entry_alias.set_sensitive(True)
+                if self.switch_reuse_client:
+                    self.switch_reuse_client.set_sensitive(True)
+                if self.entry_custom_cid:
+                    self.entry_custom_cid.set_sensitive(True)
+                if self.entry_custom_csec:
+                    self.entry_custom_csec.set_sensitive(True)
                 self.btn_start.set_sensitive(True)
                 self.btn_start.set_label("Reintentar")
                 self.row_action.set_subtitle(msg)
@@ -353,6 +398,8 @@ class AddAccountDialog(Adw.Window):
         self._cancel_cb = self.app_ref.start_add_account_flow(
             alias=alias,
             reuse_custom_client=reuse,
+            custom_client_id=custom_cid,
+            custom_client_secret=custom_csec,
             on_complete=lambda ok, m: GLib.idle_add(_done, ok, m),
         )
 
@@ -412,7 +459,11 @@ class GDriveWindow(Adw.ApplicationWindow):
         toolbar_view = Adw.ToolbarView()
         self.toast_overlay.set_child(toolbar_view)
 
-        header = Adw.HeaderBar()
+        self.header = Adw.HeaderBar()
+        self.header_welcome_title = Adw.WindowTitle(
+            title="Google Drive",
+            subtitle="Configuración inicial",
+        )
         self.view_stack = Adw.ViewStack()
 
         # Selector de cuenta centrado con insignia pastel de la cuenta activa
@@ -437,42 +488,46 @@ class GDriveWindow(Adw.ApplicationWindow):
         chip.append(self.lbl_header_account)
         chip.append(Gtk.Image.new_from_icon_name("pan-down-symbolic"))
         self.account_menu_btn.set_child(chip)
-        header.set_title_widget(self.account_menu_btn)
+        self.header.set_title_widget(self.account_menu_btn)
 
-        btn_add_top = Gtk.Button(
+        self.btn_add_top = Gtk.Button(
             icon_name="list-add-symbolic",
             tooltip_text="Añadir otra cuenta de Google Drive",
         )
-        btn_add_top.connect("clicked", lambda _b: self.open_add_account_dialog())
-        header.pack_start(btn_add_top)
+        self.btn_add_top.connect("clicked", lambda _b: self.open_add_account_dialog())
+        self.header.pack_start(self.btn_add_top)
 
-        btn_refresh = Gtk.Button(
+        self.btn_refresh = Gtk.Button(
             icon_name="view-refresh-symbolic",
             tooltip_text="Forzar búsqueda de cambios remotos",
         )
-        btn_refresh.connect("clicked", lambda _b: self._on_refresh_clicked())
-        header.pack_start(btn_refresh)
+        self.btn_refresh.connect("clicked", lambda _b: self._on_refresh_clicked())
+        self.header.pack_start(self.btn_refresh)
 
-        toolbar_view.add_top_bar(header)
+        toolbar_view.add_top_bar(self.header)
 
         # Franja completa para las 4 pestañas (0 recortes)
-        nav_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        nav_strip.set_halign(Gtk.Align.FILL)
-        nav_strip.add_css_class("nav-bar-strip")
+        self.nav_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.nav_strip.set_halign(Gtk.Align.FILL)
+        self.nav_strip.add_css_class("nav-bar-strip")
         switcher = Adw.ViewSwitcher()
         switcher.set_stack(self.view_stack)
         switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
         switcher.set_hexpand(True)
         switcher.set_halign(Gtk.Align.CENTER)
-        nav_strip.append(switcher)
-        toolbar_view.add_top_bar(nav_strip)
+        self.nav_strip.append(switcher)
+        toolbar_view.add_top_bar(self.nav_strip)
 
         self.auth_banner = Adw.Banner()
         self.auth_banner.set_revealed(False)
         self.auth_banner.connect("button-clicked", self._on_banner_action)
         toolbar_view.add_top_bar(self.auth_banner)
 
-        toolbar_view.set_content(self.view_stack)
+        self.root_stack = Gtk.Stack()
+        self.root_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.root_stack.add_named(self._build_welcome_page(), "welcome")
+        self.root_stack.add_named(self.view_stack, "dashboard")
+        toolbar_view.set_content(self.root_stack)
 
         self.view_stack.add_titled_with_icon(
             self._build_activity_page(), "activity", "Resumen", "network-transmit-receive-symbolic"
@@ -485,6 +540,132 @@ class GDriveWindow(Adw.ApplicationWindow):
         )
         self.view_stack.add_titled_with_icon(
             self._build_settings_page(), "settings", "Ajustes", "emblem-system-symbolic"
+        )
+
+    def _build_welcome_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        hero_grp = Adw.PreferencesGroup()
+        hero_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        hero_box.add_css_class("hero-card")
+        hero_box.add_css_class("acc-blue")
+        hero_box.set_halign(Gtk.Align.FILL)
+
+        logo = Gtk.Image.new_from_icon_name("io.github.maec.GoogleDriveLinux")
+        logo.set_pixel_size(64)
+        logo.set_halign(Gtk.Align.CENTER)
+        logo.set_margin_top(6)
+        hero_box.append(logo)
+
+        lbl_title = Gtk.Label(label="Bienvenido a Google Drive para Linux")
+        lbl_title.add_css_class("title-2")
+        lbl_title.set_wrap(True)
+        lbl_title.set_justify(Gtk.Justification.CENTER)
+        hero_box.append(lbl_title)
+
+        lbl_desc = Gtk.Label(
+            label=(
+                "Accede a tus unidades en streaming directamente desde Nautilus, fija carpetas clave "
+                "para trabajar sin conexión y añade tantas cuentas de Google como necesites."
+            )
+        )
+        lbl_desc.add_css_class("dim-label")
+        lbl_desc.set_wrap(True)
+        lbl_desc.set_justify(Gtk.Justification.CENTER)
+        lbl_desc.set_margin_bottom(4)
+        hero_box.append(lbl_desc)
+
+        hero_grp.add(hero_box)
+        page.add(hero_grp)
+
+        setup_grp = Adw.PreferencesGroup(
+            title="Conectar tu primera cuenta",
+            description=f"Se montará automáticamente en {HOME}/Google Drive con marcador en Nautilus.",
+        )
+
+        saved_cid, _ = get_shared_custom_oauth_credentials(self.app_ref.settings.rclone_config)
+        self.welcome_oauth_expander = Adw.ExpanderRow(
+            title="Credenciales OAuth propias de Google Cloud (Opcional)",
+            subtitle=(
+                "Credenciales propias ya detectadas en este equipo"
+                if saved_cid
+                else "Recomendado para evitar límites de cuota compartidos"
+            ),
+        )
+        self.welcome_oauth_expander.add_prefix(Gtk.Image.new_from_icon_name("security-high-symbolic"))
+
+        self.welcome_entry_cid = Adw.EntryRow(title="Client ID (.apps.googleusercontent.com)")
+        self.welcome_entry_csec = Adw.PasswordEntryRow(title="Client Secret")
+        self.welcome_oauth_expander.add_row(self.welcome_entry_cid)
+        self.welcome_oauth_expander.add_row(self.welcome_entry_csec)
+
+        row_console = Adw.ActionRow(
+            title="Crear credenciales OAuth de Escritorio gratis",
+            subtitle="Habilita Google Drive API y crea un ID de cliente tipo «Aplicación de escritorio»",
+        )
+        btn_console = Gtk.Button(label="Google Cloud Console")
+        btn_console.set_valign(Gtk.Align.CENTER)
+        btn_console.connect(
+            "clicked",
+            lambda _b: self.app_ref.open_uri("https://console.cloud.google.com/apis/credentials"),
+        )
+        row_console.add_suffix(btn_console)
+        self.welcome_oauth_expander.add_row(row_console)
+        setup_grp.add(self.welcome_oauth_expander)
+
+        self.welcome_row_connect = Adw.ActionRow(
+            title="Autorización segura en el navegador",
+            subtitle="Se abrirá una pestaña de Google para autorizar el acceso a tu unidad",
+        )
+        self.welcome_spinner = Gtk.Spinner()
+        self.welcome_spinner.set_valign(Gtk.Align.CENTER)
+        self.welcome_row_connect.add_prefix(self.welcome_spinner)
+
+        self.btn_welcome_connect = Gtk.Button()
+        self.btn_welcome_connect.set_child(
+            Adw.ButtonContent(icon_name="globe-symbolic", label="Iniciar sesión con Google")
+        )
+        self.btn_welcome_connect.add_css_class("suggested-action")
+        self.btn_welcome_connect.set_valign(Gtk.Align.CENTER)
+        self.btn_welcome_connect.connect("clicked", self._on_welcome_connect_clicked)
+        self.welcome_row_connect.add_suffix(self.btn_welcome_connect)
+        setup_grp.add(self.welcome_row_connect)
+
+        page.add(setup_grp)
+        self._welcome_cancel_cb = None
+        return page
+
+    def _on_welcome_connect_clicked(self, _btn: Gtk.Button) -> None:
+        cid = self.welcome_entry_cid.get_text().strip()
+        csec = self.welcome_entry_csec.get_text().strip()
+        self.welcome_entry_cid.set_sensitive(False)
+        self.welcome_entry_csec.set_sensitive(False)
+        self.btn_welcome_connect.set_sensitive(False)
+        self.welcome_spinner.start()
+        self.welcome_row_connect.set_subtitle("Completa el inicio de sesión en tu navegador web…")
+
+        def _done(ok: bool, msg: str) -> None:
+            self.welcome_spinner.stop()
+            self.welcome_entry_cid.set_sensitive(True)
+            self.welcome_entry_csec.set_sensitive(True)
+            self.btn_welcome_connect.set_sensitive(True)
+            if ok:
+                self.welcome_row_connect.set_subtitle(
+                    "Se abrirá una pestaña de Google para autorizar el acceso a tu unidad"
+                )
+                self.sync_settings_inputs()
+                self.refresh_all()
+                self.show_toast(msg)
+            else:
+                self.welcome_row_connect.set_subtitle(msg)
+                self.show_toast(msg)
+
+        self._welcome_cancel_cb = self.app_ref.start_add_account_flow(
+            alias="",
+            reuse_custom_client=True,
+            custom_client_id=cid,
+            custom_client_secret=csec,
+            on_complete=lambda ok, m: GLib.idle_add(_done, ok, m),
         )
 
     def _build_activity_page(self) -> Gtk.Widget:
@@ -750,12 +931,17 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.btn_cancel_oauth = Gtk.Button(label="Cancelar")
         self.btn_cancel_oauth.set_valign(Gtk.Align.CENTER)
         self.btn_cancel_oauth.set_visible(False)
-        self.btn_cancel_oauth.connect("clicked", lambda _b: self._active_slot().engine.cancel_oauth_reconnect())
+        self.btn_cancel_oauth.connect("clicked", self._on_cancel_oauth_clicked)
         self.row_token_meta.add_suffix(self.btn_cancel_oauth)
         grp_oauth.add(self.row_token_meta)
 
         page.add(grp_oauth)
         return page
+
+    def _on_cancel_oauth_clicked(self, _btn: Gtk.Button) -> None:
+        slot = self._active_slot()
+        if slot:
+            slot.engine.cancel_oauth_reconnect()
 
     def _build_settings_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
@@ -819,18 +1005,19 @@ class GDriveWindow(Adw.ApplicationWindow):
     # Sincronización reactiva con identidad de color por cuenta
     # ------------------------------------------------------------------
 
-    def _active_slot(self) -> "AccountSlot":
+    def _active_slot(self) -> "AccountSlot | None":
         return self.app_ref.get_active_slot()
 
     def sync_settings_inputs(self) -> None:
         slot = self._active_slot()
         self._updating_controls = True
         try:
-            cur_sz = slot.account.vfs_cache_max_size
-            idx = CACHE_SIZE_OPTIONS.index(cur_sz) if cur_sz in CACHE_SIZE_OPTIONS else 2
-            self.combo_cache_max.set_selected(idx)
-            self.entry_bwlimit.set_text(slot.account.bwlimit or "")
             self.switch_notif.set_active(bool(self.app_ref.settings.notifications_enabled))
+            if slot is not None:
+                cur_sz = slot.account.vfs_cache_max_size
+                idx = CACHE_SIZE_OPTIONS.index(cur_sz) if cur_sz in CACHE_SIZE_OPTIONS else 2
+                self.combo_cache_max.set_selected(idx)
+                self.entry_bwlimit.set_text(slot.account.bwlimit or "")
         finally:
             self._updating_controls = False
 
@@ -896,6 +1083,23 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def refresh_all(self) -> None:
         slot = self._active_slot()
+        if slot is None:
+            self.root_stack.set_visible_child_name("welcome")
+            if self.header.get_title_widget() is not self.header_welcome_title:
+                self.header.set_title_widget(self.header_welcome_title)
+            self.nav_strip.set_visible(False)
+            self.btn_add_top.set_visible(False)
+            self.btn_refresh.set_visible(False)
+            self.auth_banner.set_revealed(False)
+            return
+
+        self.root_stack.set_visible_child_name("dashboard")
+        if self.header.get_title_widget() is not self.account_menu_btn:
+            self.header.set_title_widget(self.account_menu_btn)
+        self.nav_strip.set_visible(True)
+        self.btn_add_top.set_visible(True)
+        self.btn_refresh.set_visible(True)
+
         acc = slot.account
         eng = slot.engine
         cm = slot.cache_manager
@@ -1292,6 +1496,8 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def _on_banner_action(self, _banner: Adw.Banner) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
         st = slot.engine.state
         if st in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
             self._on_reconnect_clicked()
@@ -1304,6 +1510,8 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def _on_reconnect_clicked(self) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
         eng = slot.engine
         if eng.state == STATE_AUTH_IN_PROGRESS and eng.auth_url:
             self.app_ref.copy_text_to_clipboard(eng.auth_url)
@@ -1315,6 +1523,8 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def _on_toggle_pause_clicked(self, _btn: Gtk.Button) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
         st = slot.engine.state
         aid = slot.account.id
         if st in (STATE_MOUNTED, STATE_SYNCING):
@@ -1330,11 +1540,15 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def _on_refresh_clicked(self) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
         self.app_ref.refresh_remote(slot.account.id)
         self.show_toast(f"Buscando cambios en {slot.account.email or slot.account.short_title}…")
 
     def _on_clear_cache_clicked(self, _btn: Gtk.Button) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
 
         def _bg() -> None:
             _ok, msg = slot.cache_manager.clear_unpinned_cache()
@@ -1355,6 +1569,8 @@ class GDriveWindow(Adw.ApplicationWindow):
 
     def _pick_to_pin(self, folder: bool) -> None:
         slot = self._active_slot()
+        if slot is None:
+            return
         dlg = Gtk.FileDialog()
         dlg.set_title("Seleccionar carpeta sin conexión" if folder else "Seleccionar archivo sin conexión")
         if os.path.isdir(slot.account.mount_dir):
@@ -1393,6 +1609,8 @@ class GDriveWindow(Adw.ApplicationWindow):
         if self._updating_controls:
             return
         slot = self._active_slot()
+        if slot is None:
+            return
         acc = slot.account
         sel_idx = self.combo_cache_max.get_selected()
         new_max = CACHE_SIZE_OPTIONS[sel_idx] if 0 <= sel_idx < len(CACHE_SIZE_OPTIONS) else "50G"
@@ -1416,6 +1634,9 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.show_toast("Ajustes guardados")
 
     def _on_copy_logs(self, _btn: Gtk.Button) -> None:
-        txt = "\n".join(self._active_slot().engine.logs)
+        slot = self._active_slot()
+        if slot is None:
+            return
+        txt = "\n".join(slot.engine.logs)
         self.app_ref.copy_text_to_clipboard(txt)
         self.show_toast("Registro copiado al portapapeles")

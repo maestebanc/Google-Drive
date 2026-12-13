@@ -1,4 +1,4 @@
-"""Icono multicuenta en la barra superior de GNOME con iconos simbólicos nativos (Papirus / GNOME)."""
+"""Icono y menú multicuenta en la barra superior de GNOME con iconos vectoriales pastel por cuenta."""
 
 from __future__ import annotations
 
@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Any
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+import gi
+
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf, Gio, GLib
 
 from .config import DATA_DIR, HOME, format_bytes, format_speed
 from .rclone_engine import (
@@ -27,17 +30,6 @@ if TYPE_CHECKING:
     from .app import AccountSlot, GDriveApplication
 
 
-STATE_SYMBOLIC_ICON = {
-    STATE_MOUNTED: "emblem-ok-symbolic",
-    STATE_SYNCING: "emblem-synchronizing-symbolic",
-    STATE_STARTING: "emblem-synchronizing-symbolic",
-    STATE_PAUSED: "media-playback-pause-symbolic",
-    STATE_AUTH_REQUIRED: "dialog-warning-symbolic",
-    STATE_AUTH_IN_PROGRESS: "dialog-password-symbolic",
-    STATE_ERROR: "dialog-error-symbolic",
-    STATE_STOPPED: "network-offline-symbolic",
-}
-
 STATE_SHORT_TEXT = {
     STATE_MOUNTED: "Sincronizado",
     STATE_SYNCING: "Sincronizando…",
@@ -49,6 +41,97 @@ STATE_SHORT_TEXT = {
     STATE_STOPPED: "Desmontado",
 }
 
+_ICON_PNG_CACHE: dict[tuple[str, str], dbus.Array] = {}
+
+
+def _svg_for_menu_icon(kind: str, color: str) -> str:
+    if kind == "status_ok":
+        body = f"""
+        <circle cx="12" cy="12" r="9.5" fill="{color}" fill-opacity="0.22" stroke="{color}" stroke-width="1.9"/>
+        <path d="M8.2 12.3 l2.5 2.5 l5.2 -5.4" fill="none" stroke="{color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        """
+    elif kind == "status_sync":
+        body = f"""
+        <circle cx="12" cy="12" r="9.5" fill="{color}" fill-opacity="0.20" stroke="{color}" stroke-width="1.6" stroke-opacity="0.45"/>
+        <path d="M7.5 12 a4.5 4.5 0 0 1 7.6 -3.2 M16.5 12 a4.5 4.5 0 0 1 -7.6 3.2" fill="none" stroke="{color}" stroke-width="2.0" stroke-linecap="round"/>
+        <polygon points="15.3,6.2 16.8,9.8 13.1,9.3" fill="{color}"/>
+        <polygon points="8.7,17.8 7.2,14.2 10.9,14.7" fill="{color}"/>
+        """
+    elif kind == "status_paused":
+        body = f"""
+        <circle cx="12" cy="12" r="9.5" fill="{color}" fill-opacity="0.16" stroke="{color}" stroke-width="1.8" stroke-opacity="0.75"/>
+        <rect x="9.2" y="8.3" width="2.1" height="7.4" rx="1" fill="{color}"/>
+        <rect x="12.7" y="8.3" width="2.1" height="7.4" rx="1" fill="{color}"/>
+        """
+    elif kind == "status_warn":
+        body = """
+        <circle cx="12" cy="12" r="9.5" fill="#f7768e" fill-opacity="0.24" stroke="#f7768e" stroke-width="1.9"/>
+        <rect x="11" y="7" width="2" height="6.2" rx="1" fill="#f7768e"/>
+        <circle cx="12" cy="16" r="1.2" fill="#f7768e"/>
+        """
+    elif kind == "folder":
+        body = f"""
+        <path d="M3 7.2 C3 5.9 4.0 5 5.2 5 H9.4 L11.4 7.2 H18.8 C20.0 7.2 21 8.2 21 9.4 V17.5 C21 18.8 20.0 19.8 18.8 19.8 H5.2 C4.0 19.8 3 18.8 3 17.5 Z" fill="{color}" fill-opacity="0.34"/>
+        <rect x="3" y="8.6" width="18" height="11.2" rx="2.4" fill="{color}" fill-opacity="0.90"/>
+        """
+    elif kind == "pause":
+        body = f"""
+        <rect x="7.2" y="5.5" width="3.3" height="13" rx="1.5" fill="{color}" fill-opacity="0.88"/>
+        <rect x="13.5" y="5.5" width="3.3" height="13" rx="1.5" fill="{color}" fill-opacity="0.88"/>
+        """
+    elif kind == "play":
+        body = f"""
+        <path d="M7.5 5.6 L18.2 12 L7.5 18.4 Z" fill="{color}" stroke="{color}" stroke-width="1.4" stroke-linejoin="round"/>
+        """
+    elif kind == "key":
+        body = """
+        <circle cx="8.5" cy="12" r="4.2" fill="#e0af68" fill-opacity="0.22" stroke="#e0af68" stroke-width="2"/>
+        <path d="M12.7 12 H20 M17 12 V15 M19.5 12 V14.5" fill="none" stroke="#e0af68" stroke-width="2" stroke-linecap="round"/>
+        """
+    elif kind == "panel":
+        body = """
+        <rect x="3.5" y="3.5" width="7.2" height="7.2" rx="2" fill="#9aa5ce" fill-opacity="0.92"/>
+        <rect x="13.3" y="3.5" width="7.2" height="7.2" rx="2" fill="#7aa2f7" fill-opacity="0.85"/>
+        <rect x="3.5" y="13.3" width="7.2" height="7.2" rx="2" fill="#7aa2f7" fill-opacity="0.55"/>
+        <rect x="13.3" y="13.3" width="7.2" height="7.2" rx="2" fill="#9aa5ce" fill-opacity="0.70"/>
+        """
+    elif kind == "globe":
+        body = """
+        <circle cx="12" cy="12" r="8.8" fill="#7dcfff" fill-opacity="0.14" stroke="#7dcfff" stroke-width="1.8"/>
+        <ellipse cx="12" cy="12" rx="4.2" ry="8.8" fill="none" stroke="#7dcfff" stroke-width="1.5"/>
+        <line x1="3.5" y1="12" x2="20.5" y2="12" stroke="#7dcfff" stroke-width="1.5"/>
+        """
+    elif kind == "add":
+        body = """
+        <circle cx="12" cy="12" r="9" fill="#9ece6a" fill-opacity="0.18" stroke="#9ece6a" stroke-width="1.8"/>
+        <path d="M12 7.8 V16.2 M7.8 12 H16.2" fill="none" stroke="#9ece6a" stroke-width="2.1" stroke-linecap="round"/>
+        """
+    else:  # power
+        body = """
+        <path d="M12 4.5 V11.5" fill="none" stroke="#f7768e" stroke-width="2.1" stroke-linecap="round"/>
+        <path d="M7.3 7.2 A 7.2 7.2 0 1 0 16.7 7.2" fill="none" stroke="#f7768e" stroke-width="2.0" stroke-linecap="round"/>
+        """
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="32" height="32">{body}</svg>'
+
+
+def render_menu_icon_bytes(kind: str, color: str = "#7aa2f7") -> dbus.Array | None:
+    key = (kind, color)
+    cached = _ICON_PNG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        svg = _svg_for_menu_icon(kind, color)
+        stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(svg.encode("utf-8")))
+        pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, 32, 32, True, None)
+        ok, buf = pb.save_to_bufferv("png", [], [])
+        if ok:
+            arr = dbus.Array(buf, signature="y")
+            _ICON_PNG_CACHE[key] = arr
+            return arr
+    except Exception:
+        pass
+    return None
+
 
 def _short_mount_display(mount_dir: str) -> str:
     home_str = str(HOME)
@@ -58,7 +141,7 @@ def _short_mount_display(mount_dir: str) -> str:
 
 
 class GDriveDBusMenu(dbus.service.Object):
-    """Menú D-Bus nativo usando `icon-name` simbólicos del tema activo (sin emojis)."""
+    """Menú D-Bus nativo con iconos vectoriales coloreados por cuenta."""
 
     def __init__(self, bus: dbus.Bus, controller: "TrayController"):
         super().__init__(bus, "/MenuBar")
@@ -66,6 +149,7 @@ class GDriveDBusMenu(dbus.service.Object):
         self.revision = 1
         self._actions: dict[int, tuple[str, str]] = {}
         self._item_props: dict[int, dbus.Dictionary] = {}
+        self._item_sig: list[tuple[int, str, str, str, bool]] = []
 
     @dbus.service.method("org.freedesktop.DBus.Introspectable", out_signature="s")
     def Introspect(self) -> str:
@@ -115,7 +199,8 @@ class GDriveDBusMenu(dbus.service.Object):
         self,
         item_id: int,
         label: str,
-        icon_name: str = "",
+        icon_kind: str = "",
+        icon_color: str = "#7aa2f7",
         enabled: bool = True,
     ) -> tuple[Any, ...]:
         raw: dict[str, Any] = {
@@ -123,10 +208,13 @@ class GDriveDBusMenu(dbus.service.Object):
             "enabled": dbus.Boolean(enabled),
             "visible": dbus.Boolean(True),
         }
-        if icon_name:
-            raw["icon-name"] = dbus.String(icon_name)
+        if icon_kind:
+            png_arr = render_menu_icon_bytes(icon_kind, icon_color)
+            if png_arr is not None:
+                raw["icon-data"] = png_arr
         props = dbus.Dictionary(raw, signature="sv")
         self._item_props[item_id] = props
+        self._item_sig.append((item_id, label, icon_kind, icon_color, enabled))
         return (dbus.Int32(item_id), props, dbus.Array([], signature="v"))
 
     def _sep(self, item_id: int) -> tuple[Any, ...]:
@@ -135,6 +223,7 @@ class GDriveDBusMenu(dbus.service.Object):
             signature="sv",
         )
         self._item_props[item_id] = props
+        self._item_sig.append((item_id, "---", "", "", True))
         return (dbus.Int32(item_id), props, dbus.Array([], signature="v"))
 
     def _append_account_section(
@@ -144,7 +233,16 @@ class GDriveDBusMenu(dbus.service.Object):
         eng = slot.engine
         st = eng.state
         aid = acc.id
-        st_icon = STATE_SYMBOLIC_ICON.get(st, "emblem-ok-symbolic")
+        accent = acc.accent_hex
+
+        if st in (STATE_AUTH_REQUIRED, STATE_ERROR):
+            st_kind = "status_warn"
+        elif st in (STATE_SYNCING, STATE_STARTING, STATE_AUTH_IN_PROGRESS):
+            st_kind = "status_sync"
+        elif st in (STATE_PAUSED, STATE_STOPPED):
+            st_kind = "status_paused"
+        else:
+            st_kind = "status_ok"
 
         title_ident = acc.email or acc.short_title
         speed = float((eng.stats or {}).get("speed") or 0.0)
@@ -160,7 +258,15 @@ class GDriveDBusMenu(dbus.service.Object):
             suffix = f"  ·  {STATE_SHORT_TEXT.get(st, st)}"
 
         self._actions[base_id + 1] = ("select_panel", aid)
-        items.append(self._item(base_id + 1, f"{title_ident}{suffix}", icon_name=st_icon, enabled=True))
+        items.append(
+            self._item(
+                base_id + 1,
+                f"{title_ident}{suffix}",
+                icon_kind=st_kind,
+                icon_color=accent,
+                enabled=True,
+            )
+        )
 
         if st in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
             self._actions[base_id + 2] = ("reconnect", aid)
@@ -168,7 +274,8 @@ class GDriveDBusMenu(dbus.service.Object):
                 self._item(
                     base_id + 2,
                     "Reconectar cuenta…",
-                    icon_name="dialog-password-symbolic",
+                    icon_kind="key",
+                    icon_color="#e0af68",
                 )
             )
 
@@ -177,7 +284,8 @@ class GDriveDBusMenu(dbus.service.Object):
             self._item(
                 base_id + 3,
                 f"Abrir {_short_mount_display(acc.mount_dir)}",
-                icon_name="folder-open-symbolic",
+                icon_kind="folder",
+                icon_color=accent,
             )
         )
 
@@ -187,7 +295,8 @@ class GDriveDBusMenu(dbus.service.Object):
                 self._item(
                     base_id + 4,
                     "Pausar sincronización",
-                    icon_name="media-playback-pause-symbolic",
+                    icon_kind="pause",
+                    icon_color="#e0af68",
                 )
             )
         elif st == STATE_PAUSED:
@@ -196,7 +305,8 @@ class GDriveDBusMenu(dbus.service.Object):
                 self._item(
                     base_id + 4,
                     "Reanudar sincronización",
-                    icon_name="media-playback-start-symbolic",
+                    icon_kind="play",
+                    icon_color="#9ece6a",
                 )
             )
         elif st in (STATE_STOPPED, STATE_ERROR):
@@ -205,13 +315,15 @@ class GDriveDBusMenu(dbus.service.Object):
                 self._item(
                     base_id + 4,
                     "Conectar unidad",
-                    icon_name="media-playback-start-symbolic",
+                    icon_kind="play",
+                    icon_color="#9ece6a",
                 )
             )
 
     def _rebuild_items(self) -> list[tuple[Any, ...]]:
         self._actions.clear()
         self._item_props.clear()
+        self._item_sig.clear()
         root_props = dbus.Dictionary({"children-display": dbus.String("submenu")}, signature="sv")
         self._item_props[0] = root_props
 
@@ -225,17 +337,17 @@ class GDriveDBusMenu(dbus.service.Object):
 
         items.append(self._sep(9000))
         self._actions[9001] = ("open_panel", "")
-        items.append(self._item(9001, "Panel de Google Drive", icon_name="preferences-system-symbolic"))
+        items.append(self._item(9001, "Panel de Google Drive", icon_kind="panel"))
 
         self._actions[9002] = ("open_web", "")
-        items.append(self._item(9002, "Abrir en el navegador", icon_name="web-browser-symbolic"))
+        items.append(self._item(9002, "Abrir en el navegador", icon_kind="globe"))
 
         self._actions[9003] = ("add_account", "")
-        items.append(self._item(9003, "Añadir otra cuenta…", icon_name="list-add-symbolic"))
+        items.append(self._item(9003, "Añadir otra cuenta…", icon_kind="add"))
 
         items.append(self._sep(9004))
         self._actions[9005] = ("quit", "")
-        items.append(self._item(9005, "Desmontar todo y salir", icon_name="system-shutdown-symbolic"))
+        items.append(self._item(9005, "Desmontar todo y salir", icon_kind="power"))
         return items
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
@@ -452,16 +564,8 @@ class TrayController:
                 if icon_sig[1] != prev_title:
                     self.sni.NewTitle()
 
-            items = self.menu._rebuild_items()
-            menu_sig = tuple(
-                (
-                    int(it[0]),
-                    str(it[1].get("label", "")),
-                    str(it[1].get("icon-name", "")),
-                    bool(it[1].get("enabled", True)),
-                )
-                for it in items
-            )
+            self.menu._rebuild_items()
+            menu_sig = tuple(self.menu._item_sig)
             if menu_sig != self._last_menu_sig:
                 self._last_menu_sig = menu_sig
                 self.menu.revision += 1

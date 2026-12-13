@@ -59,6 +59,49 @@ def slugify_remote_name(raw_label: str, existing: set[str]) -> str:
     return candidate
 
 
+ACCOUNT_PALETTE: dict[str, dict[str, str]] = {
+    "blue": {
+        "name": "Zafiro",
+        "hex": "#7aa2f7",
+        "folder_icon": "folder-blue-google-drive",
+    },
+    "teal": {
+        "name": "Turquesa",
+        "hex": "#4fd1c5",
+        "folder_icon": "folder-teal-google-drive",
+    },
+    "violet": {
+        "name": "Lavanda",
+        "hex": "#bb9af7",
+        "folder_icon": "folder-violet-google-drive",
+    },
+    "amber": {
+        "name": "Ámbar",
+        "hex": "#e0af68",
+        "folder_icon": "folder-orange-google-drive",
+    },
+    "rose": {
+        "name": "Coral",
+        "hex": "#f7768e",
+        "folder_icon": "folder-pink-google-drive",
+    },
+    "green": {
+        "name": "Salvia",
+        "hex": "#9ece6a",
+        "folder_icon": "folder-green-google-drive",
+    },
+}
+
+PALETTE_ORDER = list(ACCOUNT_PALETTE.keys())
+
+
+def pick_next_accent_color(used_colors: list[str]) -> str:
+    for key in PALETTE_ORDER:
+        if key not in used_colors:
+            return key
+    return PALETTE_ORDER[len(used_colors) % len(PALETTE_ORDER)]
+
+
 @dataclass
 class AccountConfig:
     id: str = "gdrive"
@@ -69,6 +112,7 @@ class AccountConfig:
     display_name: str = ""
     vfs_cache_max_size: str = "50G"
     bwlimit: str = ""
+    accent_color: str = ""
     enabled: bool = True
 
     @property
@@ -80,6 +124,29 @@ class AccountConfig:
     @property
     def short_title(self) -> str:
         return self.label or self.email or self.remote_name
+
+    @property
+    def color_key(self) -> str:
+        return self.accent_color if self.accent_color in ACCOUNT_PALETTE else "blue"
+
+    @property
+    def accent_hex(self) -> str:
+        return ACCOUNT_PALETTE[self.color_key]["hex"]
+
+    @property
+    def folder_icon_name(self) -> str:
+        return ACCOUNT_PALETTE[self.color_key]["folder_icon"]
+
+    @property
+    def avatar_letter(self) -> str:
+        if self.email and "@" in self.email:
+            local, domain = self.email.split("@", 1)
+            if not domain.lower().startswith("gmail."):
+                return domain[0].upper()
+            if local:
+                return local[0].upper()
+        src = (self.label or self.display_name or self.remote_name or "G").strip()
+        return src[0].upper() if src else "G"
 
 
 @dataclass
@@ -95,6 +162,17 @@ class Settings:
     active_account_id: str = "gdrive"
     accounts: list[AccountConfig] = field(default_factory=list)
 
+    def _ensure_distinct_colors(self) -> None:
+        used: list[str] = []
+        for acc in self.accounts:
+            if acc.accent_color in ACCOUNT_PALETTE and acc.accent_color not in used:
+                used.append(acc.accent_color)
+            elif acc.accent_color in ACCOUNT_PALETTE:
+                used.append(acc.accent_color)
+            else:
+                acc.accent_color = pick_next_accent_color(used)
+                used.append(acc.accent_color)
+
     @classmethod
     def load(cls) -> "Settings":
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -109,7 +187,6 @@ class Settings:
                         if isinstance(item, dict):
                             accounts.append(AccountConfig(**{k: v for k, v in item.items() if k in acc_fields}))
                 else:
-                    # Migración transparente desde formato monocuenta v1.0
                     rem = raw.get("remote_name", "gdrive")
                     mdir = raw.get("mount_dir", str(HOME / "Google Drive"))
                     accounts.append(
@@ -120,6 +197,7 @@ class Settings:
                             mount_dir=mdir,
                             vfs_cache_max_size=raw.get("vfs_cache_max_size", "50G"),
                             bwlimit=raw.get("bwlimit", ""),
+                            accent_color="blue",
                             enabled=True,
                         )
                     )
@@ -127,6 +205,7 @@ class Settings:
                 top_fields = {f for f in cls.__dataclass_fields__ if f != "accounts"}
                 filtered = {k: v for k, v in raw.items() if k in top_fields}
                 inst = cls(**filtered, accounts=accounts)
+                inst._ensure_distinct_colors()
                 if not any(a.id == inst.active_account_id for a in inst.accounts) and inst.accounts:
                     inst.active_account_id = inst.accounts[0].id
                 inst.save()
@@ -134,7 +213,7 @@ class Settings:
             except Exception:
                 pass
 
-        default_acc = AccountConfig()
+        default_acc = AccountConfig(accent_color="blue")
         s = cls(active_account_id=default_acc.id, accounts=[default_acc])
         s.save()
         return s

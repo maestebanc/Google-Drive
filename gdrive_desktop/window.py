@@ -1,4 +1,4 @@
-"""Ventana principal multicuenta GTK4 + Libadwaita con diseño nativo GNOME / Papirus Dark."""
+"""Ventana principal multicuenta GTK4 + Libadwaita con acentos pastel estéticos por cuenta."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from .config import HOME, format_bytes, format_eta, format_speed, get_shared_custom_oauth_credentials
+from .config import (
+    ACCOUNT_PALETTE,
+    HOME,
+    PALETTE_ORDER,
+    format_bytes,
+    format_eta,
+    format_speed,
+    get_shared_custom_oauth_credentials,
+)
 from .rclone_engine import (
     STATE_AUTH_IN_PROGRESS,
     STATE_AUTH_REQUIRED,
@@ -29,14 +37,43 @@ if TYPE_CHECKING:
     from .app import AccountSlot, GDriveApplication
 
 
-APP_CSS = """
+def _build_palette_css() -> str:
+    rules: list[str] = []
+    for key, meta in ACCOUNT_PALETTE.items():
+        hx = meta["hex"]
+        rules.append(
+            f"""
+            .avatar-badge.acc-{key} {{
+                background-color: alpha({hx}, 0.20);
+                color: {hx};
+                border: 1px solid alpha({hx}, 0.48);
+            }}
+            .hero-card.acc-{key} {{
+                border-color: alpha({hx}, 0.34);
+            }}
+            .smooth-bar.acc-{key} progress {{
+                background-color: {hx};
+            }}
+            .accent-icon.acc-{key} {{
+                color: {hx};
+            }}
+            .swatch-btn.acc-{key} {{
+                background-color: {hx};
+            }}
+            """
+        )
+    return "\n".join(rules)
+
+
+APP_CSS = (
+    """
 .hero-card {
     background-color: @card_bg_color;
     color: @card_fg_color;
     border-radius: 16px;
     padding: 18px 20px;
     border: 1px solid alpha(currentColor, 0.08);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
 }
 .kpi-tile {
     background-color: @card_bg_color;
@@ -47,10 +84,10 @@ APP_CSS = """
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
 }
 .kpi-label {
-    font-size: 0.76rem;
+    font-size: 0.75rem;
     font-weight: 700;
     letter-spacing: 0.04em;
-    opacity: 0.62;
+    opacity: 0.65;
 }
 .kpi-value {
     font-size: 1.25rem;
@@ -61,6 +98,48 @@ APP_CSS = """
     font-size: 0.80rem;
     opacity: 0.68;
 }
+.kpi-icon-net {
+    color: #7dcfff;
+}
+.kpi-icon-disk {
+    color: #bb9af7;
+}
+.smooth-bar.bar-disk progress {
+    background-color: #bb9af7;
+}
+.avatar-badge {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+    font-weight: 800;
+    font-size: 0.78rem;
+}
+.avatar-badge-sm {
+    min-width: 20px;
+    min-height: 20px;
+    font-size: 0.72rem;
+}
+.avatar-badge-lg {
+    min-width: 32px;
+    min-height: 32px;
+    font-size: 0.88rem;
+}
+.swatch-btn {
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1.5px solid transparent;
+    opacity: 0.62;
+}
+.swatch-btn:hover {
+    opacity: 0.92;
+}
+.swatch-btn.swatch-active {
+    opacity: 1.0;
+    border-color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
 .status-pill {
     padding: 4px 12px;
     border-radius: 999px;
@@ -68,20 +147,20 @@ APP_CSS = """
     font-size: 0.78rem;
 }
 .pill-ok {
-    background-color: alpha(#43a047, 0.18);
-    color: #66bb6a;
+    background-color: alpha(#9ece6a, 0.18);
+    color: #9ece6a;
 }
 .pill-sync {
-    background-color: alpha(#1e88e5, 0.20);
-    color: #64b5f6;
+    background-color: alpha(#7dcfff, 0.18);
+    color: #7dcfff;
 }
 .pill-warn {
-    background-color: alpha(#fb8c00, 0.20);
-    color: #ffb74d;
+    background-color: alpha(#e0af68, 0.20);
+    color: #e0af68;
 }
 .pill-err {
-    background-color: alpha(#e53935, 0.20);
-    color: #ef5350;
+    background-color: alpha(#f7768e, 0.20);
+    color: #f7768e;
 }
 .status-dot {
     min-width: 8px;
@@ -89,16 +168,16 @@ APP_CSS = """
     border-radius: 999px;
 }
 .dot-ok {
-    background-color: #43a047;
+    background-color: #9ece6a;
 }
 .dot-sync {
-    background-color: #42a5f5;
+    background-color: #7dcfff;
 }
 .dot-warn {
-    background-color: #ffa726;
+    background-color: #e0af68;
 }
 .dot-err {
-    background-color: #ef5350;
+    background-color: #f7768e;
 }
 .smooth-bar trough {
     min-height: 7px;
@@ -127,6 +206,8 @@ APP_CSS = """
     background-color: alpha(black, 0.18);
 }
 """
+    + _build_palette_css()
+)
 
 CACHE_SIZE_OPTIONS = ["10G", "25G", "50G", "100G", "200G"]
 
@@ -162,13 +243,21 @@ def _dot_class_for_state(st: str) -> str:
     return "dot-warn"
 
 
-def _make_status_dot(st: str) -> Gtk.Box:
-    dot = Gtk.Box()
-    dot.set_valign(Gtk.Align.CENTER)
-    dot.set_halign(Gtk.Align.CENTER)
-    dot.add_css_class("status-dot")
-    dot.add_css_class(_dot_class_for_state(st))
-    return dot
+def _make_avatar_badge(letter: str, color_key: str, size_cls: str = "") -> Gtk.Label:
+    lbl = Gtk.Label(label=letter)
+    lbl.set_valign(Gtk.Align.CENTER)
+    lbl.set_halign(Gtk.Align.CENTER)
+    lbl.add_css_class("avatar-badge")
+    lbl.add_css_class(f"acc-{color_key}")
+    if size_cls:
+        lbl.add_css_class(size_cls)
+    return lbl
+
+
+def _set_accent_class(widget: Gtk.Widget, color_key: str) -> None:
+    for k in PALETTE_ORDER:
+        widget.remove_css_class(f"acc-{k}")
+    widget.add_css_class(f"acc-{color_key}")
 
 
 class AddAccountDialog(Adw.Window):
@@ -190,7 +279,7 @@ class AddAccountDialog(Adw.Window):
 
         grp = Adw.PreferencesGroup(
             title="Nueva unidad de Google Drive",
-            description="Se montará en paralelo con tus demás cuentas sin interferir con ellas.",
+            description="Se montará en paralelo con un color distintivo propio.",
         )
 
         self.entry_alias = Adw.EntryRow(title="Etiqueta opcional (ej. Trabajo, UOC)")
@@ -223,7 +312,7 @@ class AddAccountDialog(Adw.Window):
 
         self.btn_start = Gtk.Button()
         self.btn_start.set_child(
-            Adw.ButtonContent(icon_name="external-link-symbolic", label="Conectar con Google")
+            Adw.ButtonContent(icon_name="globe-symbolic", label="Conectar con Google")
         )
         self.btn_start.add_css_class("suggested-action")
         self.btn_start.set_valign(Gtk.Align.CENTER)
@@ -274,13 +363,13 @@ class AddAccountDialog(Adw.Window):
 
 
 class GDriveWindow(Adw.ApplicationWindow):
-    """Centro de control multicuenta Libadwaita adaptado a GNOME Dark y Papirus."""
+    """Centro de control multicuenta Libadwaita con identidad cromática por cuenta."""
 
     def __init__(self, app: "GDriveApplication"):
         super().__init__(application=app, title="Google Drive")
         self.app_ref = app
-        self.set_default_size(840, 680)
-        self.set_size_request(620, 500)
+        self.set_default_size(840, 700)
+        self.set_size_request(620, 520)
         self.set_icon_name("io.github.maec.GoogleDriveLinux")
 
         self._install_css()
@@ -326,7 +415,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         self.view_stack = Adw.ViewStack()
 
-        # Selector de cuenta centrado en la HeaderBar principal (espacio amplio y equilibrado)
+        # Selector de cuenta centrado con insignia pastel de la cuenta activa
         self.account_popover = Gtk.Popover()
         self.account_popover.set_has_arrow(True)
         self.account_popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -340,8 +429,8 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.account_menu_btn.set_tooltip_text("Cambiar de cuenta de Google o vincular otra")
         chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         chip.add_css_class("header-account-chip")
-        self.header_status_dot = _make_status_dot(STATE_MOUNTED)
-        chip.append(self.header_status_dot)
+        self.header_avatar = _make_avatar_badge("G", "blue", "avatar-badge-sm")
+        chip.append(self.header_avatar)
         self.lbl_header_account = Gtk.Label(label="Principal")
         self.lbl_header_account.set_max_width_chars(38)
         self.lbl_header_account.set_ellipsize(Pango.EllipsizeMode.END)
@@ -366,7 +455,7 @@ class GDriveWindow(Adw.ApplicationWindow):
 
         toolbar_view.add_top_bar(header)
 
-        # Segunda barra superior dedicada a las 4 pestañas a ancho completo (0 recortes)
+        # Franja completa para las 4 pestañas (0 recortes)
         nav_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         nav_strip.set_halign(Gtk.Align.FILL)
         nav_strip.add_css_class("nav-bar-strip")
@@ -401,19 +490,18 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _build_activity_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
-        # Bloque superior Dashboard (Hero Card + 3 tarjetas KPI)
         dash_grp = Adw.PreferencesGroup()
         dash_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        # 1. Hero Card de la cuenta activa
-        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-        hero.add_css_class("hero-card")
+        # 1. Hero Card coloreada suavemente según la cuenta activa
+        self.hero_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.hero_card.add_css_class("hero-card")
 
         hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        app_icon = Gtk.Image.new_from_icon_name("google-drive")
-        app_icon.set_pixel_size(42)
-        app_icon.set_valign(Gtk.Align.CENTER)
-        hero_top.append(app_icon)
+        self.hero_folder_icon = Gtk.Image.new_from_icon_name("folder-blue-google-drive")
+        self.hero_folder_icon.set_pixel_size(44)
+        self.hero_folder_icon.set_valign(Gtk.Align.CENTER)
+        hero_top.append(self.hero_folder_icon)
 
         title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         title_col.set_hexpand(True)
@@ -435,12 +523,13 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.lbl_pill.add_css_class("status-pill")
         self.lbl_pill.add_css_class("pill-ok")
         hero_top.append(self.lbl_pill)
-        hero.append(hero_top)
+        self.hero_card.append(hero_top)
 
-        # Barra de acciones rápidas con iconos simbólicos limpios
         actions_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_folder = Gtk.Button()
-        btn_folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="Abrir carpeta"))
+        self.btn_folder_content = Adw.ButtonContent(icon_name="folder-open-symbolic", label="Abrir carpeta")
+        self.btn_folder_content.add_css_class("accent-icon")
+        btn_folder.set_child(self.btn_folder_content)
         btn_folder.connect("clicked", lambda _b: self.app_ref.open_mount_folder())
         actions_bar.append(btn_folder)
 
@@ -461,17 +550,18 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.btn_toggle_pause.connect("clicked", self._on_toggle_pause_clicked)
         actions_bar.append(self.btn_toggle_pause)
 
-        hero.append(actions_bar)
-        dash_outer.append(hero)
+        self.hero_card.append(actions_bar)
+        dash_outer.append(self.hero_card)
 
-        # 2. Tira de 3 métricas KPI (Velocidad, Almacenamiento, Caché VFS)
+        # 2. Tira de 3 métricas KPI con iconos pastel armónicos
         kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, homogeneous=True)
 
-        # KPI 1: Red / Velocidad
         t_net = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         t_net.add_css_class("kpi-tile")
         net_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        net_hdr.append(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
+        ic_net = Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic")
+        ic_net.add_css_class("kpi-icon-net")
+        net_hdr.append(ic_net)
         lbl_nh = Gtk.Label(label="TRÁFICO ACTUAL", xalign=0.0)
         lbl_nh.add_css_class("kpi-label")
         net_hdr.append(lbl_nh)
@@ -484,11 +574,12 @@ class GDriveWindow(Adw.ApplicationWindow):
         t_net.append(self.lbl_kpi_speed_sub)
         kpi_row.append(t_net)
 
-        # KPI 2: Cuota en la nube
         t_quota = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         t_quota.add_css_class("kpi-tile")
         q_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        q_hdr.append(Gtk.Image.new_from_icon_name("drive-harddisk-symbolic"))
+        self.ic_kpi_cloud = Gtk.Image.new_from_icon_name("drive-harddisk-symbolic")
+        self.ic_kpi_cloud.add_css_class("accent-icon")
+        q_hdr.append(self.ic_kpi_cloud)
         lbl_qh = Gtk.Label(label="NUBE GOOGLE", xalign=0.0)
         lbl_qh.add_css_class("kpi-label")
         q_hdr.append(lbl_qh)
@@ -504,11 +595,12 @@ class GDriveWindow(Adw.ApplicationWindow):
         t_quota.append(self.lbl_kpi_quota_sub)
         kpi_row.append(t_quota)
 
-        # KPI 3: Caché local
         t_cache = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         t_cache.add_css_class("kpi-tile")
         c_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        c_hdr.append(Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic"))
+        ic_disk = Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic")
+        ic_disk.add_css_class("kpi-icon-disk")
+        c_hdr.append(ic_disk)
         lbl_ch = Gtk.Label(label="CACHÉ EN DISCO", xalign=0.0)
         lbl_ch.add_css_class("kpi-label")
         c_hdr.append(lbl_ch)
@@ -518,6 +610,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         t_cache.append(self.lbl_kpi_cache)
         self.kpi_cache_bar = Gtk.ProgressBar()
         self.kpi_cache_bar.add_css_class("smooth-bar")
+        self.kpi_cache_bar.add_css_class("bar-disk")
         t_cache.append(self.kpi_cache_bar)
         self.lbl_kpi_cache_sub = Gtk.Label(label="0 archivos locales", xalign=0.0)
         self.lbl_kpi_cache_sub.add_css_class("kpi-sub")
@@ -528,7 +621,6 @@ class GDriveWindow(Adw.ApplicationWindow):
         dash_grp.add(dash_outer)
         page.add(dash_grp)
 
-        # Cola en vivo
         self.grp_transfers = Adw.PreferencesGroup(
             title="Transferencias activas",
             description="Archivos sincronizándose con Google Drive en tiempo real",
@@ -541,7 +633,6 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.grp_transfers.add(self.row_no_transfers)
         page.add(self.grp_transfers)
 
-        # Actividad reciente
         self.grp_recent = Adw.PreferencesGroup(title="Historial reciente")
         self.row_no_recent = Adw.ActionRow(
             title="Sin transferencias recientes en esta sesión",
@@ -561,7 +652,9 @@ class GDriveWindow(Adw.ApplicationWindow):
             description="Bloques descargados bajo demanda y copias fijadas en ~/.cache/rclone",
         )
         self.row_cache_usage = Adw.ActionRow(title="Calculando caché…", subtitle="")
-        self.row_cache_usage.add_prefix(Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic"))
+        ic_cache = Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic")
+        ic_cache.add_css_class("kpi-icon-disk")
+        self.row_cache_usage.add_prefix(ic_cache)
         btn_clear_cache = Gtk.Button()
         btn_clear_cache.set_child(Adw.ButtonContent(icon_name="edit-clear-all-symbolic", label="Limpiar temporales"))
         btn_clear_cache.set_valign(Gtk.Align.CENTER)
@@ -576,6 +669,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         bar_box.set_margin_end(14)
         self.cache_bar = Gtk.ProgressBar()
         self.cache_bar.add_css_class("smooth-bar")
+        self.cache_bar.add_css_class("bar-disk")
         bar_box.append(self.cache_bar)
 
         row_bar_wrap = Adw.PreferencesRow()
@@ -613,7 +707,7 @@ class GDriveWindow(Adw.ApplicationWindow):
 
         self.grp_accounts_list = Adw.PreferencesGroup(
             title="Cuentas de Google vinculadas",
-            description="Todas las cuentas activas se montan en paralelo en tu carpeta personal",
+            description="Elige un color pastel para cada cuenta (actualiza el menú superior, el panel y la carpeta en Nautilus)",
         )
         btn_add_acc = Gtk.Button()
         btn_add_acc.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Añadir cuenta"))
@@ -624,7 +718,9 @@ class GDriveWindow(Adw.ApplicationWindow):
 
         self.grp_quota = Adw.PreferencesGroup(title="Almacenamiento de la cuenta seleccionada")
         self.row_quota = Adw.ActionRow(title="Consultando cuota…", subtitle="")
-        self.row_quota.add_prefix(Gtk.Image.new_from_icon_name("drive-harddisk-symbolic"))
+        self.ic_account_quota = Gtk.Image.new_from_icon_name("drive-harddisk-symbolic")
+        self.ic_account_quota.add_css_class("accent-icon")
+        self.row_quota.add_prefix(self.ic_account_quota)
         self.grp_quota.add(self.row_quota)
 
         qbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -720,7 +816,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         return page
 
     # ------------------------------------------------------------------
-    # Sincronización reactiva de datos
+    # Sincronización reactiva con identidad de color por cuenta
     # ------------------------------------------------------------------
 
     def _active_slot(self) -> "AccountSlot":
@@ -748,19 +844,17 @@ class GDriveWindow(Adw.ApplicationWindow):
         active_id = self.app_ref.settings.active_account_id
         for slot in self.app_ref.slots.values():
             acc = slot.account
-            st = slot.engine.state
             btn = Gtk.Button()
             btn.add_css_class("flat")
             btn.add_css_class("popover-account-btn")
 
             row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            row_box.append(_make_status_dot(st))
+            row_box.append(_make_avatar_badge(acc.avatar_letter, acc.color_key))
 
             text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             text_col.set_hexpand(True)
             primary_txt = acc.email or acc.short_title
-            lbl_top = Gtk.Label(label=primary_txt, xalign=0.0)
-            text_col.append(lbl_top)
+            text_col.append(Gtk.Label(label=primary_txt, xalign=0.0))
 
             sub_txt = acc.mount_dir.replace(str(HOME), "~")
             lbl_sub = Gtk.Label(label=sub_txt, xalign=0.0)
@@ -771,6 +865,8 @@ class GDriveWindow(Adw.ApplicationWindow):
 
             if acc.id == active_id:
                 chk = Gtk.Image.new_from_icon_name("object-select-symbolic")
+                chk.add_css_class("accent-icon")
+                _set_accent_class(chk, acc.color_key)
                 row_box.append(chk)
 
             btn.set_child(row_box)
@@ -804,12 +900,19 @@ class GDriveWindow(Adw.ApplicationWindow):
         eng = slot.engine
         cm = slot.cache_manager
         st = eng.state
+        ckey = acc.color_key
 
-        # Actualizar chip superior
+        # Actualizar chip superior y acentos de color de la cuenta activa
         self.lbl_header_account.set_label(acc.email or acc.short_title)
-        for dcls in ("dot-ok", "dot-sync", "dot-warn", "dot-err"):
-            self.header_status_dot.remove_css_class(dcls)
-        self.header_status_dot.add_css_class(_dot_class_for_state(st))
+        self.header_avatar.set_label(acc.avatar_letter)
+        _set_accent_class(self.header_avatar, ckey)
+        _set_accent_class(self.hero_card, ckey)
+        _set_accent_class(self.btn_folder_content, ckey)
+        _set_accent_class(self.ic_kpi_cloud, ckey)
+        _set_accent_class(self.kpi_quota_bar, ckey)
+        _set_accent_class(self.ic_account_quota, ckey)
+        _set_accent_class(self.quota_bar, ckey)
+        self.hero_folder_icon.set_from_icon_name(acc.folder_icon_name)
         self._rebuild_header_account_popover()
 
         # Banner de alerta
@@ -836,7 +939,6 @@ class GDriveWindow(Adw.ApplicationWindow):
         else:
             self.auth_banner.set_revealed(False)
 
-        # Hero Card
         self.lbl_hero_title.set_label(acc.email or acc.short_title)
         short_mp = acc.mount_dir.replace(str(HOME), "~")
         sub_parts = [short_mp]
@@ -919,7 +1021,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.kpi_cache_bar.set_fraction(c_frac)
         self.lbl_kpi_cache_sub.set_label(f"{c_files} archivos · máx. {acc.vfs_cache_max_size}")
 
-        self._rebuild_transfers_list(transferring, hydrating_map)
+        self._rebuild_transfers_list(transferring, hydrating_map, ckey)
         self._rebuild_recent_list(eng.transferred)
         self._refresh_offline_tab(slot, c_used, c_files, c_frac)
         self._refresh_accounts_tab(slot)
@@ -929,7 +1031,10 @@ class GDriveWindow(Adw.ApplicationWindow):
             self.log_buffer.set_text(log_text)
 
     def _rebuild_transfers_list(
-        self, transferring: list[dict[str, Any]], hydrating_map: dict[str, dict[str, Any]]
+        self,
+        transferring: list[dict[str, Any]],
+        hydrating_map: dict[str, dict[str, Any]],
+        ckey: str,
     ) -> None:
         for w in self._dynamic_transfer_rows:
             self.grp_transfers.remove(w)
@@ -949,9 +1054,13 @@ class GDriveWindow(Adw.ApplicationWindow):
             if eta:
                 sub_parts.append(f"resta {eta}")
             row = Adw.ActionRow(title=GLib.markup_escape_text(name), subtitle=" · ".join(sub_parts))
-            row.add_prefix(Gtk.Image.new_from_icon_name("emblem-synchronizing-symbolic"))
+            ic = Gtk.Image.new_from_icon_name("emblem-synchronizing-symbolic")
+            ic.add_css_class("accent-icon")
+            _set_accent_class(ic, ckey)
+            row.add_prefix(ic)
             pb = Gtk.ProgressBar()
             pb.add_css_class("smooth-bar")
+            _set_accent_class(pb, ckey)
             pb.set_fraction(max(0.0, min(1.0, pct / 100.0)))
             pb.set_valign(Gtk.Align.CENTER)
             pb.set_size_request(120, -1)
@@ -970,6 +1079,7 @@ class GDriveWindow(Adw.ApplicationWindow):
             row.add_prefix(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
             pb = Gtk.ProgressBar()
             pb.add_css_class("smooth-bar")
+            _set_accent_class(pb, ckey)
             pb.set_fraction(frac)
             pb.set_valign(Gtk.Align.CENTER)
             pb.set_size_request(120, -1)
@@ -1058,15 +1168,25 @@ class GDriveWindow(Adw.ApplicationWindow):
                 title=GLib.markup_escape_text(a.email or a.short_title),
                 subtitle=GLib.markup_escape_text(f"{short_mp}  ·  {q_str}"),
             )
-            row.add_prefix(_make_status_dot(s.engine.state))
+            row.add_prefix(_make_avatar_badge(a.avatar_letter, a.color_key, "avatar-badge-lg"))
 
-            if a.id == active_slot.account.id:
-                active_lbl = Gtk.Label(label="Seleccionada")
-                active_lbl.set_valign(Gtk.Align.CENTER)
-                active_lbl.add_css_class("status-pill")
-                active_lbl.add_css_class("pill-sync")
-                row.add_suffix(active_lbl)
-            else:
+            # Selector de color pastel por cuenta (6 puntos clicables)
+            swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            swatch_box.set_valign(Gtk.Align.CENTER)
+            swatch_box.set_margin_end(6)
+            for pkey in PALETTE_ORDER:
+                pmeta = ACCOUNT_PALETTE[pkey]
+                sw = Gtk.Button(tooltip_text=f"Color {pmeta['name']}")
+                sw.add_css_class("swatch-btn")
+                sw.add_css_class(f"acc-{pkey}")
+                if pkey == a.color_key:
+                    sw.add_css_class("swatch-active")
+                sw.set_valign(Gtk.Align.CENTER)
+                sw.connect("clicked", lambda _b, aid=a.id, ck=pkey: self._on_swatch_clicked(aid, ck))
+                swatch_box.append(sw)
+            row.add_suffix(swatch_box)
+
+            if a.id != active_slot.account.id:
                 btn_sel = Gtk.Button(label="Ver")
                 btn_sel.set_valign(Gtk.Align.CENTER)
                 btn_sel.connect("clicked", lambda _b, aid=a.id: self._on_switch_account_clicked(aid))
@@ -1144,6 +1264,10 @@ class GDriveWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------------
     # Manejadores de acciones
     # ------------------------------------------------------------------
+
+    def _on_swatch_clicked(self, account_id: str, color_key: str) -> None:
+        self.app_ref.set_account_accent_color(account_id, color_key)
+        self.refresh_all()
 
     def _confirm_remove_account(self, account_id: str, title: str) -> None:
         dlg = Adw.AlertDialog.new(

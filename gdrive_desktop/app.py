@@ -24,6 +24,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from .cache_manager import CacheManager
 from .config import (
+    ACCOUNT_PALETTE,
     APP_ID,
     HOME,
     RUNTIME_STATE_FILE,
@@ -36,6 +37,7 @@ from .config import (
     format_speed,
     get_shared_custom_oauth_credentials,
     list_rclone_drive_remotes,
+    pick_next_accent_color,
     pins_file_for_account,
     remove_nautilus_bookmark,
     slugify_remote_name,
@@ -122,16 +124,32 @@ class GDriveApplication(Adw.Application):
         self.slots[acc.id] = slot
         bmark_label = "Google Drive" if acc.mount_dir.endswith("/Google Drive") else os.path.basename(acc.mount_dir)
         ensure_nautilus_bookmark(acc.mount_dir, bmark_label)
+        self._apply_account_folder_icon(acc)
+        return slot
+
+    def _apply_account_folder_icon(self, acc: AccountConfig) -> None:
+        icon_name = acc.folder_icon_name
+        mount_dir = acc.mount_dir
         threading.Thread(
-            target=lambda d=acc.mount_dir: subprocess.run(
-                ["gio", "set", d, "metadata::custom-icon-name", "folder-google-drive"],
+            target=lambda: subprocess.run(
+                ["gio", "set", mount_dir, "metadata::custom-icon-name", icon_name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             ),
             daemon=True,
         ).start()
-        return slot
+
+    def set_account_accent_color(self, account_id: str, color_key: str) -> None:
+        if color_key not in ACCOUNT_PALETTE:
+            return
+        slot = self.slots.get(account_id)
+        if not slot:
+            return
+        slot.account.accent_color = color_key
+        self.settings.save()
+        self._apply_account_folder_icon(slot.account)
+        self._schedule_ui_refresh()
 
     def get_slot(self, account_id: str | None = None) -> AccountSlot | None:
         if account_id:
@@ -364,6 +382,7 @@ class GDriveApplication(Adw.Application):
 
             update_rclone_remote_keys(self.settings.rclone_config, remote_name, kv)
 
+            next_color = pick_next_accent_color([a.color_key for a in self.settings.accounts])
             new_acc = AccountConfig(
                 id=remote_name,
                 label=chosen_label,
@@ -373,6 +392,7 @@ class GDriveApplication(Adw.Application):
                 display_name=disp_name,
                 vfs_cache_max_size="50G",
                 bwlimit="",
+                accent_color=next_color,
                 enabled=True,
             )
 

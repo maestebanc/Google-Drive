@@ -1,4 +1,4 @@
-"""Icono multicuenta en la barra superior de GNOME (StatusNotifierItem + DBusMenu plano compatible con GJS)."""
+"""Icono multicuenta en la barra superior de GNOME con iconos simbólicos nativos (Papirus / GNOME)."""
 
 from __future__ import annotations
 
@@ -27,15 +27,15 @@ if TYPE_CHECKING:
     from .app import AccountSlot, GDriveApplication
 
 
-STATE_DOT = {
-    STATE_MOUNTED: "🟢",
-    STATE_SYNCING: "🔄",
-    STATE_STARTING: "⏳",
-    STATE_PAUSED: "⏸",
-    STATE_AUTH_REQUIRED: "⚠️",
-    STATE_AUTH_IN_PROGRESS: "🔑",
-    STATE_ERROR: "⚠️",
-    STATE_STOPPED: "⚪",
+STATE_SYMBOLIC_ICON = {
+    STATE_MOUNTED: "emblem-ok-symbolic",
+    STATE_SYNCING: "emblem-synchronizing-symbolic",
+    STATE_STARTING: "emblem-synchronizing-symbolic",
+    STATE_PAUSED: "media-playback-pause-symbolic",
+    STATE_AUTH_REQUIRED: "dialog-warning-symbolic",
+    STATE_AUTH_IN_PROGRESS: "dialog-password-symbolic",
+    STATE_ERROR: "dialog-error-symbolic",
+    STATE_STOPPED: "network-offline-symbolic",
 }
 
 STATE_SHORT_TEXT = {
@@ -58,7 +58,7 @@ def _short_mount_display(mount_dir: str) -> str:
 
 
 class GDriveDBusMenu(dbus.service.Object):
-    """Implementación de `com.canonical.dbusmenu` sin submenús anidados (evita bug deep_unpack de AppIndicator)."""
+    """Menú D-Bus nativo usando `icon-name` simbólicos del tema activo (sin emojis)."""
 
     def __init__(self, bus: dbus.Bus, controller: "TrayController"):
         super().__init__(bus, "/MenuBar")
@@ -111,15 +111,21 @@ class GDriveDBusMenu(dbus.service.Object):
     def AboutToShow(self, _id: int) -> bool:
         return True
 
-    def _item(self, item_id: int, label: str, enabled: bool = True) -> tuple[Any, ...]:
-        props = dbus.Dictionary(
-            {
-                "label": dbus.String(label),
-                "enabled": dbus.Boolean(enabled),
-                "visible": dbus.Boolean(True),
-            },
-            signature="sv",
-        )
+    def _item(
+        self,
+        item_id: int,
+        label: str,
+        icon_name: str = "",
+        enabled: bool = True,
+    ) -> tuple[Any, ...]:
+        raw: dict[str, Any] = {
+            "label": dbus.String(label),
+            "enabled": dbus.Boolean(enabled),
+            "visible": dbus.Boolean(True),
+        }
+        if icon_name:
+            raw["icon-name"] = dbus.String(icon_name)
+        props = dbus.Dictionary(raw, signature="sv")
         self._item_props[item_id] = props
         return (dbus.Int32(item_id), props, dbus.Array([], signature="v"))
 
@@ -132,56 +138,76 @@ class GDriveDBusMenu(dbus.service.Object):
         return (dbus.Int32(item_id), props, dbus.Array([], signature="v"))
 
     def _append_account_section(
-        self, items: list[tuple[Any, ...]], base_id: int, slot: "AccountSlot", multi: bool
+        self, items: list[tuple[Any, ...]], base_id: int, slot: "AccountSlot"
     ) -> None:
         acc = slot.account
         eng = slot.engine
         st = eng.state
         aid = acc.id
-        dot = STATE_DOT.get(st, "🟢")
+        st_icon = STATE_SYMBOLIC_ICON.get(st, "emblem-ok-symbolic")
 
+        title_ident = acc.email or acc.short_title
+        speed = float((eng.stats or {}).get("speed") or 0.0)
         quota = eng.quota or {}
         used_q = quota.get("used")
         total_q = quota.get("total")
-        q_part = (
-            f" · {format_bytes(used_q)} / {format_bytes(total_q)}"
-            if used_q is not None and total_q
-            else f" · {STATE_SHORT_TEXT.get(st, st)}"
-        )
 
-        # Cabecera clicable de la cuenta (abre el panel enfocado en esa cuenta)
+        if st == STATE_SYNCING and speed > 1024:
+            suffix = f"  ·  {format_speed(speed)}"
+        elif used_q is not None and total_q:
+            suffix = f"  ·  {format_bytes(used_q)} / {format_bytes(total_q)}"
+        else:
+            suffix = f"  ·  {STATE_SHORT_TEXT.get(st, st)}"
+
         self._actions[base_id + 1] = ("select_panel", aid)
-        items.append(self._item(base_id + 1, f"{dot} {acc.display_title}{q_part}", enabled=True))
+        items.append(self._item(base_id + 1, f"{title_ident}{suffix}", icon_name=st_icon, enabled=True))
 
-        if not multi:
-            speed = (eng.stats or {}).get("speed") or 0.0
-            cache_b, _ = slot.cache_manager.get_effective_cache_usage()
+        if st in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
+            self._actions[base_id + 2] = ("reconnect", aid)
             items.append(
                 self._item(
                     base_id + 2,
-                    f"   Red: {format_speed(speed)}  ·  Caché: {format_bytes(cache_b)}",
-                    enabled=False,
+                    "Reconectar cuenta…",
+                    icon_name="dialog-password-symbolic",
                 )
             )
 
-        if st in (STATE_AUTH_REQUIRED, STATE_AUTH_IN_PROGRESS):
-            self._actions[base_id + 3] = ("reconnect", aid)
-            items.append(self._item(base_id + 3, f"   🔑 Reconectar {acc.short_title}…"))
-
-        self._actions[base_id + 4] = ("open_folder", aid)
-        items.append(self._item(base_id + 4, f"   📂 Abrir {_short_mount_display(acc.mount_dir)}"))
+        self._actions[base_id + 3] = ("open_folder", aid)
+        items.append(
+            self._item(
+                base_id + 3,
+                f"Abrir {_short_mount_display(acc.mount_dir)}",
+                icon_name="folder-open-symbolic",
+            )
+        )
 
         if st in (STATE_MOUNTED, STATE_SYNCING):
-            self._actions[base_id + 5] = ("pause", aid)
-            lbl_p = f"   ⏸ Pausar ({acc.short_title})" if multi else "   ⏸ Pausar sincronización"
-            items.append(self._item(base_id + 5, lbl_p))
+            self._actions[base_id + 4] = ("pause", aid)
+            items.append(
+                self._item(
+                    base_id + 4,
+                    "Pausar sincronización",
+                    icon_name="media-playback-pause-symbolic",
+                )
+            )
         elif st == STATE_PAUSED:
-            self._actions[base_id + 5] = ("resume", aid)
-            lbl_r = f"   ▶️ Reanudar ({acc.short_title})" if multi else "   ▶️ Reanudar sincronización"
-            items.append(self._item(base_id + 5, lbl_r))
+            self._actions[base_id + 4] = ("resume", aid)
+            items.append(
+                self._item(
+                    base_id + 4,
+                    "Reanudar sincronización",
+                    icon_name="media-playback-start-symbolic",
+                )
+            )
         elif st in (STATE_STOPPED, STATE_ERROR):
-            self._actions[base_id + 5] = ("mount", aid)
-            items.append(self._item(base_id + 5, f"   ▶️ Montar {acc.short_title}"))
+            self._actions[base_id + 4] = ("mount", aid)
+            items.append(
+                self._item(
+                    base_id + 4,
+                    "Conectar unidad",
+                    icon_name="media-playback-start-symbolic",
+                )
+            )
 
     def _rebuild_items(self) -> list[tuple[Any, ...]]:
         self._actions.clear()
@@ -190,27 +216,26 @@ class GDriveDBusMenu(dbus.service.Object):
         self._item_props[0] = root_props
 
         slots = list(self.controller.app.slots.values())
-        multi = len(slots) > 1
         items: list[tuple[Any, ...]] = []
 
         for idx, slot in enumerate(slots, start=1):
             if idx > 1:
                 items.append(self._sep(idx * 100))
-            self._append_account_section(items, idx * 100 + 10, slot, multi=multi)
+            self._append_account_section(items, idx * 100 + 10, slot)
 
         items.append(self._sep(9000))
         self._actions[9001] = ("open_panel", "")
-        items.append(self._item(9001, "🪟 Abrir panel de Google Drive"))
+        items.append(self._item(9001, "Panel de Google Drive", icon_name="preferences-system-symbolic"))
 
         self._actions[9002] = ("open_web", "")
-        items.append(self._item(9002, "🌐 Abrir Google Drive en la web"))
+        items.append(self._item(9002, "Abrir en el navegador", icon_name="web-browser-symbolic"))
 
         self._actions[9003] = ("add_account", "")
-        items.append(self._item(9003, "➕ Añadir otra cuenta de Google…"))
+        items.append(self._item(9003, "Añadir otra cuenta…", icon_name="list-add-symbolic"))
 
         items.append(self._sep(9004))
         self._actions[9005] = ("quit", "")
-        items.append(self._item(9005, "⏻ Desmontar todo y salir"))
+        items.append(self._item(9005, "Desmontar todo y salir", icon_name="system-shutdown-symbolic"))
         return items
 
     @dbus.service.method("com.canonical.dbusmenu", in_signature="iias", out_signature="u(ia{sv}av)")
@@ -428,7 +453,15 @@ class TrayController:
                     self.sni.NewTitle()
 
             items = self.menu._rebuild_items()
-            menu_sig = tuple((int(it[0]), str(it[1].get("label", "")), bool(it[1].get("enabled", True))) for it in items)
+            menu_sig = tuple(
+                (
+                    int(it[0]),
+                    str(it[1].get("label", "")),
+                    str(it[1].get("icon-name", "")),
+                    bool(it[1].get("enabled", True)),
+                )
+                for it in items
+            )
             if menu_sig != self._last_menu_sig:
                 self._last_menu_sig = menu_sig
                 self.menu.revision += 1

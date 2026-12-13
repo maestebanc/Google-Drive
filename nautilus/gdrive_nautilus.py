@@ -1,4 +1,4 @@
-"""Extensión Nautilus 4.1 multicuenta para Google Drive para Linux."""
+"""Extensión Nautilus 4.1 multicuenta para Google Drive (iconos simbólicos limpios estilo GNOME/Papirus)."""
 
 from __future__ import annotations
 
@@ -30,8 +30,6 @@ DEFAULT_MOUNT_DIR = str(HOME / "Google Drive")
 
 
 class _RuntimeStateCache:
-    """Caché ultrarrápida en memoria del archivo local `runtime_state.json`."""
-
     def __init__(self) -> None:
         self._mtime_ns: int = -1
         self._mounts: list[dict[str, Any]] = [{"mount_dir": DEFAULT_MOUNT_DIR, "account_id": "gdrive", "label": "Principal"}]
@@ -99,7 +97,6 @@ def _send_daemon_cmd_async(payload: dict[str, Any], files_to_refresh: list[Any] 
 
 
 def _open_web_focused_from_nautilus(path: str) -> None:
-    """Resuelve el enlace remoto y lo abre desde el propio proceso enfocado de Nautilus en Wayland."""
     def _worker() -> None:
         url = "https://drive.google.com/drive/my-drive"
         try:
@@ -159,8 +156,6 @@ class GoogleDriveNautilusExtension(
     Nautilus.InfoProvider,
     Nautilus.ColumnProvider,
 ):
-    """Integra emblemas, columna de estado y submenú Google Drive en todas las cuentas montadas."""
-
     def get_columns(self) -> list[Nautilus.Column]:
         return [
             Nautilus.Column.new(
@@ -189,7 +184,6 @@ class GoogleDriveNautilusExtension(
         mount_dir = os.path.normpath(mnt.get("mount_dir") or DEFAULT_MOUNT_DIR)
         daemon_state = mnt.get("state", "")
 
-        # Emblema en la carpeta raíz de cualquiera de las cuentas vista desde ~
         if norm_path == mount_dir:
             if daemon_state in ("AUTH_REQUIRED", "ERROR"):
                 file.add_emblem("emblem-gdrive-error")
@@ -240,10 +234,6 @@ class GoogleDriveNautilusExtension(
         else:
             file.add_string_attribute("gdrive_status", "En la nube")
 
-    # ------------------------------------------------------------------
-    # Menús contextuales multicuenta
-    # ------------------------------------------------------------------
-
     def get_file_items(self, files: list[Nautilus.FileInfo]) -> list[Nautilus.MenuItem]:
         if not files:
             return []
@@ -280,8 +270,8 @@ class GoogleDriveNautilusExtension(
         root_item = Nautilus.MenuItem.new(
             "GDriveNautilus::root_menu",
             menu_title,
-            "Opciones de Google Drive para Linux",
-            "io.github.maec.GoogleDriveLinux",
+            "Opciones de Google Drive",
+            "google-drive",
         )
         submenu = Nautilus.Menu()
         root_item.set_submenu(submenu)
@@ -289,7 +279,7 @@ class GoogleDriveNautilusExtension(
         if matched_mount.get("state") == "AUTH_REQUIRED":
             it_reconn = Nautilus.MenuItem.new(
                 "GDriveNautilus::reconnect",
-                "🔑 Reconectar esta cuenta…",
+                "Reconectar esta cuenta…",
                 "Renovar el token OAuth en el navegador",
                 "dialog-password-symbolic",
             )
@@ -301,9 +291,9 @@ class GoogleDriveNautilusExtension(
         if not is_root_only:
             it_pin = Nautilus.MenuItem.new(
                 "GDriveNautilus::pin",
-                "📌 Disponible sin conexión",
+                "Disponible sin conexión",
                 "Descargar y mantener siempre una copia local en este dispositivo",
-                "starred-symbolic",
+                "view-pin-symbolic",
             )
             it_pin.connect(
                 "activate",
@@ -315,7 +305,7 @@ class GoogleDriveNautilusExtension(
 
             it_evict = Nautilus.MenuItem.new(
                 "GDriveNautilus::evict",
-                "☁️ Liberar espacio (solo en la nube)",
+                "Liberar espacio (solo en la nube)",
                 "Eliminar la copia en caché local manteniendo el archivo en Google Drive",
                 "weather-overcast-symbolic",
             )
@@ -331,7 +321,7 @@ class GoogleDriveNautilusExtension(
                 single = valid_paths[0]
                 it_link = Nautilus.MenuItem.new(
                     "GDriveNautilus::copy_link",
-                    "🔗 Copiar enlace para compartir",
+                    "Copiar enlace para compartir",
                     "Generar o recuperar el enlace de Google Drive en el portapapeles",
                     "insert-link-symbolic",
                 )
@@ -343,9 +333,9 @@ class GoogleDriveNautilusExtension(
 
                 it_web = Nautilus.MenuItem.new(
                     "GDriveNautilus::open_web",
-                    "🌐 Abrir en Google Drive web",
+                    "Abrir en Google Drive web",
                     "Abrir directamente este elemento en drive.google.com",
-                    "web-browser-symbolic",
+                    "external-link-symbolic",
                 )
                 it_web.connect(
                     "activate",
@@ -355,7 +345,7 @@ class GoogleDriveNautilusExtension(
 
         it_panel = Nautilus.MenuItem.new(
             "GDriveNautilus::open_panel",
-            "🪟 Abrir panel de esta cuenta",
+            "Panel de Google Drive",
             "Mostrar transferencias, cuota y preferencias",
             "preferences-system-symbolic",
         )
@@ -387,7 +377,7 @@ class GoogleDriveNautilusExtension(
             "GDriveNautilus::bg_root",
             menu_title,
             "Acciones de Google Drive en esta carpeta",
-            "io.github.maec.GoogleDriveLinux",
+            "google-drive",
         )
         submenu = Nautilus.Menu()
         root_item.set_submenu(submenu)
@@ -395,7 +385,7 @@ class GoogleDriveNautilusExtension(
         if mnt.get("state") == "AUTH_REQUIRED":
             it_reconn = Nautilus.MenuItem.new(
                 "GDriveNautilus::bg_reconnect",
-                "🔑 Reconectar esta cuenta…",
+                "Reconectar esta cuenta…",
                 "Renovar el token OAuth en el navegador",
                 "dialog-password-symbolic",
             )
@@ -406,7 +396,7 @@ class GoogleDriveNautilusExtension(
 
         it_refresh = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_refresh",
-            "🔄 Buscar cambios remotos aquí",
+            "Buscar cambios remotos aquí",
             "Forzar comprobación inmediata de cambios en la nube",
             "view-refresh-symbolic",
         )
@@ -415,16 +405,16 @@ class GoogleDriveNautilusExtension(
 
         it_web = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_web",
-            "🌐 Abrir esta carpeta en Google Drive web",
+            "Abrir esta carpeta en la web",
             "Abrir en el navegador",
-            "web-browser-symbolic",
+            "external-link-symbolic",
         )
         it_web.connect("activate", lambda _m, path=np: _open_web_focused_from_nautilus(path))
         submenu.append_item(it_web)
 
         it_add = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_add_acc",
-            "➕ Añadir otra cuenta de Google…",
+            "Añadir otra cuenta…",
             "Vincular una cuenta adicional en ~/Google Drive (Nombre)",
             "list-add-symbolic",
         )
@@ -433,7 +423,7 @@ class GoogleDriveNautilusExtension(
 
         it_panel = Nautilus.MenuItem.new(
             "GDriveNautilus::bg_panel",
-            "🪟 Abrir panel de Google Drive",
+            "Panel de Google Drive",
             "Mostrar el centro de control de Google Drive",
             "preferences-system-symbolic",
         )

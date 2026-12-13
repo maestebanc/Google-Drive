@@ -122,6 +122,15 @@ class GDriveApplication(Adw.Application):
         self.slots[acc.id] = slot
         bmark_label = "Google Drive" if acc.mount_dir.endswith("/Google Drive") else os.path.basename(acc.mount_dir)
         ensure_nautilus_bookmark(acc.mount_dir, bmark_label)
+        threading.Thread(
+            target=lambda d=acc.mount_dir: subprocess.run(
+                ["gio", "set", d, "metadata::custom-icon-name", "folder-google-drive"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ),
+            daemon=True,
+        ).start()
         return slot
 
     def get_slot(self, account_id: str | None = None) -> AccountSlot | None:
@@ -573,7 +582,7 @@ class GDriveApplication(Adw.Application):
                 "-a",
                 "Google Drive",
                 "-i",
-                "io.github.maec.GoogleDriveLinux",
+                "google-drive",
                 "-u",
                 urgency,
             ]
@@ -598,7 +607,7 @@ class GDriveApplication(Adw.Application):
 
     def _on_auth_alert_from_thread(self, engine: RcloneEngine, message: str) -> None:
         self.send_desktop_notification(
-            f"⚠️ Sesión caducada ({engine.account.short_title})",
+            f"Sesión caducada ({engine.account.short_title})",
             message,
             urgency="critical",
             oauth_account_id=engine.account.id,
@@ -606,7 +615,7 @@ class GDriveApplication(Adw.Application):
 
     def _on_oauth_success_from_thread(self, engine: RcloneEngine) -> None:
         self.send_desktop_notification(
-            f"✓ Conectado ({engine.account.short_title})",
+            f"Conectado ({engine.account.short_title})",
             f"Unidad montada en {engine.account.mount_dir}.",
             urgency="normal",
         )
@@ -680,7 +689,7 @@ class GDriveApplication(Adw.Application):
                 added_all.extend(self.slots[aid].cache_manager.pin_paths(ps))
             if added_all:
                 self.send_desktop_notification(
-                    "📌 Disponible sin conexión",
+                    "Disponible sin conexión",
                     f"Descargando copia local para {len(added_all)} elemento(s).",
                 )
             return {"ok": True, "pinned": added_all}
@@ -699,7 +708,7 @@ class GDriveApplication(Adw.Application):
                 all_ok = all_ok and ok
                 msgs.append(msg)
             summary = " · ".join(msgs) if msgs else "Ruta fuera de Google Drive."
-            self.send_desktop_notification("☁️ Espacio local", summary)
+            self.send_desktop_notification("Espacio local", summary)
             return {"ok": all_ok, "message": summary}
 
         if cmd in ("open_web", "resolve_web_url"):
@@ -729,10 +738,10 @@ class GDriveApplication(Adw.Application):
             try:
                 url = slot.engine.get_public_share_link(rel)
                 self.copy_text_to_clipboard(url)
-                self.send_desktop_notification("🔗 Enlace copiado", url)
+                self.send_desktop_notification("Enlace copiado", url)
                 return {"ok": True, "url": url}
             except Exception as exc:
-                self.send_desktop_notification("⚠️ Error al crear enlace", str(exc))
+                self.send_desktop_notification("Error al crear enlace", str(exc))
                 return {"ok": False, "error": str(exc)}
 
         if cmd == "refresh":

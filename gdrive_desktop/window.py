@@ -1,4 +1,4 @@
-"""Ventana principal multicuenta GTK4 + Libadwaita para Google Drive para Linux."""
+"""Ventana principal multicuenta GTK4 + Libadwaita con diseño nativo GNOME / Papirus Dark."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from .config import HOME, format_bytes, format_eta, format_speed, get_shared_custom_oauth_credentials
 from .rclone_engine import (
@@ -30,35 +30,97 @@ if TYPE_CHECKING:
 
 
 APP_CSS = """
+.hero-card {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border-radius: 16px;
+    padding: 18px 20px;
+    border: 1px solid alpha(currentColor, 0.08);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+.kpi-tile {
+    background-color: @card_bg_color;
+    color: @card_fg_color;
+    border-radius: 14px;
+    padding: 14px 16px;
+    border: 1px solid alpha(currentColor, 0.07);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+.kpi-label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    opacity: 0.62;
+}
+.kpi-value {
+    font-size: 1.25rem;
+    font-weight: 800;
+    font-feature-settings: "tnum";
+}
+.kpi-sub {
+    font-size: 0.80rem;
+    opacity: 0.68;
+}
 .status-pill {
-    padding: 4px 10px;
+    padding: 4px 12px;
     border-radius: 999px;
     font-weight: 700;
-    font-size: 0.82rem;
+    font-size: 0.78rem;
 }
 .pill-ok {
-    background-color: alpha(@success_color, 0.18);
-    color: @success_color;
+    background-color: alpha(#43a047, 0.18);
+    color: #66bb6a;
 }
 .pill-sync {
-    background-color: alpha(@accent_color, 0.18);
-    color: @accent_color;
+    background-color: alpha(#1e88e5, 0.20);
+    color: #64b5f6;
 }
 .pill-warn {
-    background-color: alpha(@warning_color, 0.20);
-    color: @warning_color;
+    background-color: alpha(#fb8c00, 0.20);
+    color: #ffb74d;
 }
 .pill-err {
-    background-color: alpha(@error_color, 0.20);
-    color: @error_color;
+    background-color: alpha(#e53935, 0.20);
+    color: #ef5350;
+}
+.status-dot {
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+}
+.dot-ok {
+    background-color: #43a047;
+}
+.dot-sync {
+    background-color: #42a5f5;
+}
+.dot-warn {
+    background-color: #ffa726;
+}
+.dot-err {
+    background-color: #ef5350;
+}
+.smooth-bar trough {
+    min-height: 7px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.12);
+}
+.smooth-bar progress {
+    min-height: 7px;
+    border-radius: 999px;
+}
+.popover-account-btn {
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+.header-account-chip {
+    padding: 0 4px;
 }
 .log-view {
     font-family: monospace;
-    font-size: 0.84rem;
-    padding: 10px;
-}
-.account-btn-box {
-    padding: 0 4px;
+    font-size: 0.82rem;
+    padding: 12px;
+    background-color: alpha(black, 0.18);
 }
 """
 
@@ -86,8 +148,27 @@ def _parse_size_to_bytes(spec: str) -> int:
         return 50 * (1024**3)
 
 
+def _dot_class_for_state(st: str) -> str:
+    if st == STATE_MOUNTED:
+        return "dot-ok"
+    if st in (STATE_SYNCING, STATE_STARTING, STATE_AUTH_IN_PROGRESS):
+        return "dot-sync"
+    if st in (STATE_AUTH_REQUIRED, STATE_ERROR):
+        return "dot-err"
+    return "dot-warn"
+
+
+def _make_status_dot(st: str) -> Gtk.Box:
+    dot = Gtk.Box()
+    dot.set_valign(Gtk.Align.CENTER)
+    dot.set_halign(Gtk.Align.CENTER)
+    dot.add_css_class("status-dot")
+    dot.add_css_class(_dot_class_for_state(st))
+    return dot
+
+
 class AddAccountDialog(Adw.Window):
-    """Asistente modal para vincular una nueva cuenta de Google Drive en ~/Google Drive (Alias)."""
+    """Asistente modal Libadwaita para vincular una nueva cuenta de Google Drive."""
 
     def __init__(self, parent: "GDriveWindow", app: "GDriveApplication"):
         super().__init__(transient_for=parent, modal=True, title="Añadir cuenta de Google Drive")
@@ -98,18 +179,17 @@ class AddAccountDialog(Adw.Window):
 
         tb = Adw.ToolbarView()
         self.set_content(tb)
-        hb = Adw.HeaderBar()
-        tb.add_top_bar(hb)
+        tb.add_top_bar(Adw.HeaderBar())
 
         page = Adw.PreferencesPage()
         tb.set_content(page)
 
         grp = Adw.PreferencesGroup(
             title="Nueva unidad de Google Drive",
-            description="Se montará en paralelo con tu cuenta actual sin interferir con ella.",
+            description="Se montará en paralelo con tus demás cuentas sin interferir con ellas.",
         )
 
-        self.entry_alias = Adw.EntryRow(title="Nombre / Etiqueta (ej. Trabajo, UOC — opcional)")
+        self.entry_alias = Adw.EntryRow(title="Etiqueta opcional (ej. Trabajo, UOC)")
         self.entry_alias.connect("changed", self._update_preview)
         grp.add(self.entry_alias)
 
@@ -122,22 +202,25 @@ class AddAccountDialog(Adw.Window):
 
         cid, _ = get_shared_custom_oauth_credentials(app.settings.rclone_config)
         self.switch_reuse_client = Adw.SwitchRow(
-            title="Reutilizar mi Client ID propio de Google Cloud",
-            subtitle="Recomendado: evita configurar otro proyecto en Google Cloud Console",
+            title="Reutilizar Client ID propio de Google Cloud",
+            subtitle="Evita crear otro proyecto OAuth en Google Cloud Console",
         )
         self.switch_reuse_client.set_active(bool(cid))
         self.switch_reuse_client.set_sensitive(bool(cid))
         grp.add(self.switch_reuse_client)
 
         self.row_action = Adw.ActionRow(
-            title="Autorización OAuth en el navegador",
-            subtitle="Se abrirá el navegador para elegir la cuenta de Google",
+            title="Autorización en el navegador",
+            subtitle="Se abrirá una pestaña para elegir tu cuenta de Google",
         )
         self.spinner = Gtk.Spinner()
         self.spinner.set_valign(Gtk.Align.CENTER)
         self.row_action.add_prefix(self.spinner)
 
-        self.btn_start = Gtk.Button(label="Conectar con Google")
+        self.btn_start = Gtk.Button()
+        self.btn_start.set_child(
+            Adw.ButtonContent(icon_name="external-link-symbolic", label="Conectar con Google")
+        )
         self.btn_start.add_css_class("suggested-action")
         self.btn_start.set_valign(Gtk.Align.CENTER)
         self.btn_start.connect("clicked", self._on_start_clicked)
@@ -171,7 +254,7 @@ class AddAccountDialog(Adw.Window):
             else:
                 self.entry_alias.set_sensitive(True)
                 self.btn_start.set_sensitive(True)
-                self.btn_start.set_label("Reintentar con Google")
+                self.btn_start.set_label("Reintentar")
                 self.row_action.set_subtitle(msg)
 
         self._cancel_cb = self.app_ref.start_add_account_flow(
@@ -187,13 +270,13 @@ class AddAccountDialog(Adw.Window):
 
 
 class GDriveWindow(Adw.ApplicationWindow):
-    """Panel de control multicuenta estilo Google Drive for Desktop."""
+    """Centro de control multicuenta Libadwaita adaptado a GNOME Dark y Papirus."""
 
     def __init__(self, app: "GDriveApplication"):
         super().__init__(application=app, title="Google Drive")
         self.app_ref = app
-        self.set_default_size(800, 660)
-        self.set_size_request(560, 480)
+        self.set_default_size(840, 680)
+        self.set_size_request(620, 500)
         self.set_icon_name("io.github.maec.GoogleDriveLinux")
 
         self._install_css()
@@ -244,8 +327,9 @@ class GDriveWindow(Adw.ApplicationWindow):
         switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
 
-        # Selector rápido de cuenta en la cabecera (estilo Drive for Windows)
+        # Selector de cuenta en la cabecera con punto LED CSS y sin emojis
         self.account_popover = Gtk.Popover()
+        self.account_popover.set_has_arrow(True)
         self.account_popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.account_popover_box.set_margin_top(6)
         self.account_popover_box.set_margin_bottom(6)
@@ -254,23 +338,32 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.account_popover.set_child(self.account_popover_box)
 
         self.account_menu_btn = Gtk.MenuButton(popover=self.account_popover)
-        self.account_menu_btn.set_tooltip_text("Cambiar de cuenta de Google o añadir una nueva")
-        acc_btn_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        acc_btn_inner.add_css_class("account-btn-box")
-        acc_btn_inner.append(Gtk.Image.new_from_icon_name("avatar-default-symbolic"))
+        self.account_menu_btn.set_tooltip_text("Cambiar de cuenta de Google o vincular otra")
+        chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        chip.add_css_class("header-account-chip")
+        self.header_status_dot = _make_status_dot(STATE_MOUNTED)
+        chip.append(self.header_status_dot)
         self.lbl_header_account = Gtk.Label(label="Principal")
-        acc_btn_inner.append(self.lbl_header_account)
-        acc_btn_inner.append(Gtk.Image.new_from_icon_name("pan-down-symbolic"))
-        self.account_menu_btn.set_child(acc_btn_inner)
+        self.lbl_header_account.set_max_width_chars(22)
+        self.lbl_header_account.set_ellipsize(Pango.EllipsizeMode.END)
+        chip.append(self.lbl_header_account)
+        chip.append(Gtk.Image.new_from_icon_name("pan-down-symbolic"))
+        self.account_menu_btn.set_child(chip)
         header.pack_start(self.account_menu_btn)
 
-        btn_open_folder = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Abrir carpeta de esta cuenta en Nautilus")
-        btn_open_folder.connect("clicked", lambda _b: self.app_ref.open_mount_folder())
-        header.pack_start(btn_open_folder)
-
-        btn_refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Buscar cambios remotos en esta cuenta")
+        btn_refresh = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            tooltip_text="Forzar búsqueda de cambios remotos",
+        )
         btn_refresh.connect("clicked", lambda _b: self._on_refresh_clicked())
         header.pack_end(btn_refresh)
+
+        btn_add_top = Gtk.Button(
+            icon_name="list-add-symbolic",
+            tooltip_text="Añadir otra cuenta de Google Drive",
+        )
+        btn_add_top.connect("clicked", lambda _b: self.open_add_account_dialog())
+        header.pack_end(btn_add_top)
 
         toolbar_view.add_top_bar(header)
 
@@ -282,13 +375,13 @@ class GDriveWindow(Adw.ApplicationWindow):
         toolbar_view.set_content(self.view_stack)
 
         self.view_stack.add_titled_with_icon(
-            self._build_activity_page(), "activity", "Actividad", "network-transmit-receive-symbolic"
+            self._build_activity_page(), "activity", "Resumen", "network-transmit-receive-symbolic"
         )
         self.view_stack.add_titled_with_icon(
-            self._build_offline_page(), "offline", "Sin conexión", "starred-symbolic"
+            self._build_offline_page(), "offline", "Sin conexión", "view-pin-symbolic"
         )
         self.view_stack.add_titled_with_icon(
-            self._build_account_page(), "account", "Cuentas", "drive-harddisk-symbolic"
+            self._build_account_page(), "account", "Cuentas", "avatar-default-symbolic"
         )
         self.view_stack.add_titled_with_icon(
             self._build_settings_page(), "settings", "Ajustes", "emblem-system-symbolic"
@@ -297,57 +390,153 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _build_activity_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
-        grp_status = Adw.PreferencesGroup(title="Estado de la cuenta seleccionada")
-        self.row_status = Adw.ActionRow(title="Comprobando estado…", subtitle="")
-        self.status_icon = Gtk.Image.new_from_icon_name("io.github.maec.GoogleDriveLinux")
-        self.status_icon.set_pixel_size(32)
-        self.row_status.add_prefix(self.status_icon)
+        # Bloque superior Dashboard (Hero Card + 3 tarjetas KPI)
+        dash_grp = Adw.PreferencesGroup()
+        dash_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        self.lbl_pill = Gtk.Label(label="Iniciando")
+        # 1. Hero Card de la cuenta activa
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        hero.add_css_class("hero-card")
+
+        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        app_icon = Gtk.Image.new_from_icon_name("google-drive")
+        app_icon.set_pixel_size(42)
+        app_icon.set_valign(Gtk.Align.CENTER)
+        hero_top.append(app_icon)
+
+        title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        title_col.set_hexpand(True)
+        title_col.set_valign(Gtk.Align.CENTER)
+        self.lbl_hero_title = Gtk.Label(label="Google Drive", xalign=0.0)
+        self.lbl_hero_title.add_css_class("title-3")
+        self.lbl_hero_title.set_ellipsize(Pango.EllipsizeMode.END)
+        title_col.append(self.lbl_hero_title)
+
+        self.lbl_hero_sub = Gtk.Label(label="~/Google Drive", xalign=0.0)
+        self.lbl_hero_sub.add_css_class("dim-label")
+        self.lbl_hero_sub.add_css_class("caption")
+        self.lbl_hero_sub.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        title_col.append(self.lbl_hero_sub)
+        hero_top.append(title_col)
+
+        self.lbl_pill = Gtk.Label(label="Sincronizado")
         self.lbl_pill.set_valign(Gtk.Align.CENTER)
         self.lbl_pill.add_css_class("status-pill")
-        self.lbl_pill.add_css_class("pill-sync")
-        self.row_status.add_suffix(self.lbl_pill)
+        self.lbl_pill.add_css_class("pill-ok")
+        hero_top.append(self.lbl_pill)
+        hero.append(hero_top)
 
-        self.btn_toggle_pause = Gtk.Button(label="Pausar")
-        self.btn_toggle_pause.set_valign(Gtk.Align.CENTER)
-        self.btn_toggle_pause.connect("clicked", self._on_toggle_pause_clicked)
-        self.row_status.add_suffix(self.btn_toggle_pause)
-        grp_status.add(self.row_status)
+        # Barra de acciones rápidas con iconos simbólicos limpios
+        actions_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_folder = Gtk.Button()
+        btn_folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="Abrir carpeta"))
+        btn_folder.connect("clicked", lambda _b: self.app_ref.open_mount_folder())
+        actions_bar.append(btn_folder)
 
-        self.row_metrics = Adw.ActionRow(
-            title="Velocidad actual: 0 B/s",
-            subtitle="0 transferencias activas · 0 en cola de subida",
-        )
-        self.row_metrics.add_prefix(Gtk.Image.new_from_icon_name("network-workgroup-symbolic"))
-        btn_web = Gtk.Button(label="Abrir Drive Web")
-        btn_web.set_valign(Gtk.Align.CENTER)
+        btn_web = Gtk.Button()
+        btn_web.set_child(Adw.ButtonContent(icon_name="external-link-symbolic", label="Drive Web"))
         btn_web.connect("clicked", lambda _b: self.app_ref.open_uri("https://drive.google.com/drive/my-drive"))
-        self.row_metrics.add_suffix(btn_web)
-        grp_status.add(self.row_metrics)
+        actions_bar.append(btn_web)
 
-        page.add(grp_status)
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        actions_bar.append(spacer)
 
+        self.btn_toggle_pause = Gtk.Button()
+        self.btn_toggle_pause_content = Adw.ButtonContent(
+            icon_name="media-playback-pause-symbolic", label="Pausar"
+        )
+        self.btn_toggle_pause.set_child(self.btn_toggle_pause_content)
+        self.btn_toggle_pause.connect("clicked", self._on_toggle_pause_clicked)
+        actions_bar.append(self.btn_toggle_pause)
+
+        hero.append(actions_bar)
+        dash_outer.append(hero)
+
+        # 2. Tira de 3 métricas KPI (Velocidad, Almacenamiento, Caché VFS)
+        kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, homogeneous=True)
+
+        # KPI 1: Red / Velocidad
+        t_net = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_net.add_css_class("kpi-tile")
+        net_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        net_hdr.append(Gtk.Image.new_from_icon_name("network-transmit-receive-symbolic"))
+        lbl_nh = Gtk.Label(label="TRÁFICO ACTUAL", xalign=0.0)
+        lbl_nh.add_css_class("kpi-label")
+        net_hdr.append(lbl_nh)
+        t_net.append(net_hdr)
+        self.lbl_kpi_speed = Gtk.Label(label="0 B/s", xalign=0.0)
+        self.lbl_kpi_speed.add_css_class("kpi-value")
+        t_net.append(self.lbl_kpi_speed)
+        self.lbl_kpi_speed_sub = Gtk.Label(label="0 operaciones activas", xalign=0.0)
+        self.lbl_kpi_speed_sub.add_css_class("kpi-sub")
+        t_net.append(self.lbl_kpi_speed_sub)
+        kpi_row.append(t_net)
+
+        # KPI 2: Cuota en la nube
+        t_quota = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_quota.add_css_class("kpi-tile")
+        q_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        q_hdr.append(Gtk.Image.new_from_icon_name("drive-harddisk-symbolic"))
+        lbl_qh = Gtk.Label(label="NUBE GOOGLE", xalign=0.0)
+        lbl_qh.add_css_class("kpi-label")
+        q_hdr.append(lbl_qh)
+        t_quota.append(q_hdr)
+        self.lbl_kpi_quota = Gtk.Label(label="—", xalign=0.0)
+        self.lbl_kpi_quota.add_css_class("kpi-value")
+        t_quota.append(self.lbl_kpi_quota)
+        self.kpi_quota_bar = Gtk.ProgressBar()
+        self.kpi_quota_bar.add_css_class("smooth-bar")
+        t_quota.append(self.kpi_quota_bar)
+        self.lbl_kpi_quota_sub = Gtk.Label(label="Consultando cuota…", xalign=0.0)
+        self.lbl_kpi_quota_sub.add_css_class("kpi-sub")
+        t_quota.append(self.lbl_kpi_quota_sub)
+        kpi_row.append(t_quota)
+
+        # KPI 3: Caché local
+        t_cache = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_cache.add_css_class("kpi-tile")
+        c_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        c_hdr.append(Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic"))
+        lbl_ch = Gtk.Label(label="CACHÉ EN DISCO", xalign=0.0)
+        lbl_ch.add_css_class("kpi-label")
+        c_hdr.append(lbl_ch)
+        t_cache.append(c_hdr)
+        self.lbl_kpi_cache = Gtk.Label(label="0 B", xalign=0.0)
+        self.lbl_kpi_cache.add_css_class("kpi-value")
+        t_cache.append(self.lbl_kpi_cache)
+        self.kpi_cache_bar = Gtk.ProgressBar()
+        self.kpi_cache_bar.add_css_class("smooth-bar")
+        t_cache.append(self.kpi_cache_bar)
+        self.lbl_kpi_cache_sub = Gtk.Label(label="0 archivos locales", xalign=0.0)
+        self.lbl_kpi_cache_sub.add_css_class("kpi-sub")
+        t_cache.append(self.lbl_kpi_cache_sub)
+        kpi_row.append(t_cache)
+
+        dash_outer.append(kpi_row)
+        dash_grp.add(dash_outer)
+        page.add(dash_grp)
+
+        # Cola en vivo
         self.grp_transfers = Adw.PreferencesGroup(
-            title="Transferencias en curso",
-            description="Subidas, descargas y descargas sin conexión activas en esta cuenta",
+            title="Transferencias activas",
+            description="Archivos sincronizándose con Google Drive en tiempo real",
         )
         self.row_no_transfers = Adw.ActionRow(
-            title="Todo está al día",
-            subtitle="No hay archivos sincronizándose en este momento",
+            title="Todo sincronizado",
+            subtitle="No hay descargas ni subidas pendientes en este momento",
         )
         self.row_no_transfers.add_prefix(Gtk.Image.new_from_icon_name("emblem-ok-symbolic"))
         self.grp_transfers.add(self.row_no_transfers)
         page.add(self.grp_transfers)
 
-        self.grp_recent = Adw.PreferencesGroup(
-            title="Actividad reciente",
-            description="Últimos archivos transferidos en esta cuenta",
-        )
+        # Actividad reciente
+        self.grp_recent = Adw.PreferencesGroup(title="Historial reciente")
         self.row_no_recent = Adw.ActionRow(
-            title="Sin actividad reciente todavía",
-            subtitle="Los archivos que abras, edites o subas aparecerán aquí",
+            title="Sin transferencias recientes en esta sesión",
+            subtitle="Los archivos transferidos aparecerán listados aquí",
         )
+        self.row_no_recent.add_prefix(Gtk.Image.new_from_icon_name("document-open-recent-symbolic"))
         self.grp_recent.add(self.row_no_recent)
         page.add(self.grp_recent)
 
@@ -357,25 +546,25 @@ class GDriveWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
 
         grp_cache = Adw.PreferencesGroup(
-            title="Espacio en caché local (VFS)",
-            description="Caché local en disco correspondiente a la cuenta seleccionada",
+            title="Uso de caché VFS en disco",
+            description="Bloques descargados bajo demanda y copias fijadas en ~/.cache/rclone",
         )
         self.row_cache_usage = Adw.ActionRow(title="Calculando caché…", subtitle="")
         self.row_cache_usage.add_prefix(Gtk.Image.new_from_icon_name("drive-harddisk-solidstate-symbolic"))
-        btn_clear_cache = Gtk.Button(label="Liberar no fijados")
+        btn_clear_cache = Gtk.Button()
+        btn_clear_cache.set_child(Adw.ButtonContent(icon_name="edit-clear-all-symbolic", label="Limpiar temporales"))
         btn_clear_cache.set_valign(Gtk.Align.CENTER)
         btn_clear_cache.connect("clicked", self._on_clear_cache_clicked)
         self.row_cache_usage.add_suffix(btn_clear_cache)
         grp_cache.add(self.row_cache_usage)
 
         bar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        bar_box.set_margin_top(8)
-        bar_box.set_margin_bottom(8)
-        bar_box.set_margin_start(12)
-        bar_box.set_margin_end(12)
-        self.cache_bar = Gtk.LevelBar()
-        self.cache_bar.set_min_value(0.0)
-        self.cache_bar.set_max_value(1.0)
+        bar_box.set_margin_top(10)
+        bar_box.set_margin_bottom(10)
+        bar_box.set_margin_start(14)
+        bar_box.set_margin_end(14)
+        self.cache_bar = Gtk.ProgressBar()
+        self.cache_bar.add_css_class("smooth-bar")
         bar_box.append(self.cache_bar)
 
         row_bar_wrap = Adw.PreferencesRow()
@@ -384,13 +573,15 @@ class GDriveWindow(Adw.ApplicationWindow):
         page.add(grp_cache)
 
         self.grp_pins = Adw.PreferencesGroup(
-            title="Disponibles sin conexión (Fijados)",
-            description="También puedes fijar o liberar archivos con clic derecho → Google Drive en Nautilus",
+            title="Elementos fijados sin conexión",
+            description="También puedes fijar o liberar elementos desde Nautilus con clic derecho → Google Drive",
         )
         header_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_pin_file = Gtk.Button(label="Fijar archivo…")
+        btn_pin_file = Gtk.Button()
+        btn_pin_file.set_child(Adw.ButtonContent(icon_name="document-new-symbolic", label="Fijar archivo"))
         btn_pin_file.connect("clicked", lambda _b: self._pick_to_pin(folder=False))
-        btn_pin_dir = Gtk.Button(label="Fijar carpeta…")
+        btn_pin_dir = Gtk.Button()
+        btn_pin_dir.set_child(Adw.ButtonContent(icon_name="folder-new-symbolic", label="Fijar carpeta"))
         btn_pin_dir.connect("clicked", lambda _b: self._pick_to_pin(folder=True))
         header_btns.append(btn_pin_file)
         header_btns.append(btn_pin_dir)
@@ -398,9 +589,9 @@ class GDriveWindow(Adw.ApplicationWindow):
 
         self.row_no_pins = Adw.ActionRow(
             title="Ningún elemento fijado en esta cuenta",
-            subtitle="Fija carpetas o documentos clave para tenerlos siempre disponibles sin internet",
+            subtitle="Fija carpetas o archivos clave para mantenerlos siempre disponibles sin red",
         )
-        self.row_no_pins.add_prefix(Gtk.Image.new_from_icon_name("starred-symbolic"))
+        self.row_no_pins.add_prefix(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
         self.grp_pins.add(self.row_no_pins)
         page.add(self.grp_pins)
 
@@ -409,39 +600,36 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _build_account_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
-        # Lista multicuenta
         self.grp_accounts_list = Adw.PreferencesGroup(
-            title="Cuentas vinculadas en este equipo",
-            description="Cada cuenta se monta de forma simultánea en su propia carpeta ~/Google Drive (Nombre)",
+            title="Cuentas de Google vinculadas",
+            description="Todas las cuentas activas se montan en paralelo en tu carpeta personal",
         )
-        btn_add_acc = Gtk.Button(label="➕ Añadir cuenta…")
+        btn_add_acc = Gtk.Button()
+        btn_add_acc.set_child(Adw.ButtonContent(icon_name="list-add-symbolic", label="Añadir cuenta"))
         btn_add_acc.add_css_class("suggested-action")
         btn_add_acc.connect("clicked", lambda _b: self.open_add_account_dialog())
         self.grp_accounts_list.set_header_suffix(btn_add_acc)
         page.add(self.grp_accounts_list)
 
-        # Cuota de la cuenta activa
         self.grp_quota = Adw.PreferencesGroup(title="Almacenamiento de la cuenta seleccionada")
         self.row_quota = Adw.ActionRow(title="Consultando cuota…", subtitle="")
-        self.row_quota.add_prefix(Gtk.Image.new_from_icon_name("drive-multidisk-symbolic"))
+        self.row_quota.add_prefix(Gtk.Image.new_from_icon_name("drive-harddisk-symbolic"))
         self.grp_quota.add(self.row_quota)
 
         qbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        qbox.set_margin_top(8)
-        qbox.set_margin_bottom(8)
-        qbox.set_margin_start(12)
-        qbox.set_margin_end(12)
-        self.quota_bar = Gtk.LevelBar()
-        self.quota_bar.set_min_value(0.0)
-        self.quota_bar.set_max_value(1.0)
+        qbox.set_margin_top(10)
+        qbox.set_margin_bottom(10)
+        qbox.set_margin_start(14)
+        qbox.set_margin_end(14)
+        self.quota_bar = Gtk.ProgressBar()
+        self.quota_bar.add_css_class("smooth-bar")
         qbox.append(self.quota_bar)
         qwrap = Adw.PreferencesRow()
         qwrap.set_child(qbox)
         self.grp_quota.add(qwrap)
         page.add(self.grp_quota)
 
-        # Detalle OAuth de la cuenta activa
-        grp_oauth = Adw.PreferencesGroup(title="Sesión OAuth de la cuenta seleccionada")
+        grp_oauth = Adw.PreferencesGroup(title="Credenciales OAuth")
         self.row_remote = Adw.ActionRow(title="", subtitle="")
         self.row_remote.add_prefix(Gtk.Image.new_from_icon_name("dialog-password-symbolic"))
         self.btn_reconnect = Gtk.Button(label="Reconectar con Google")
@@ -465,28 +653,28 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _build_settings_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
-        grp_cfg = Adw.PreferencesGroup(title="Preferencias de la cuenta seleccionada y globales")
+        grp_cfg = Adw.PreferencesGroup(title="Preferencias de sincronización")
 
         model_sizes = Gtk.StringList.new(CACHE_SIZE_OPTIONS)
         self.combo_cache_max = Adw.ComboRow(
-            title="Tamaño máximo de caché local (esta cuenta)",
-            subtitle="Espacio máximo usado antes de descartar bloques antiguos no fijados",
+            title="Límite de caché local (esta cuenta)",
+            subtitle="Tamaño máximo en disco antes de purgar bloques antiguos no fijados",
             model=model_sizes,
         )
         grp_cfg.add(self.combo_cache_max)
 
-        self.entry_bwlimit = Adw.EntryRow(title="Límite de ancho de banda de esta cuenta (ej. 10M o vacío)")
+        self.entry_bwlimit = Adw.EntryRow(title="Límite de ancho de banda (ej. 20M o vacío = sin límite)")
         grp_cfg.add(self.entry_bwlimit)
 
         self.switch_notif = Adw.SwitchRow(
-            title="Notificaciones de escritorio (global)",
-            subtitle="Avisar cuando caduque alguna sesión OAuth o se completen acciones",
+            title="Notificaciones del sistema",
+            subtitle="Avisos de escritorio ante caducidad de sesión o tareas completadas",
         )
         grp_cfg.add(self.switch_notif)
 
         row_save = Adw.ActionRow(
-            title="Aplicar cambios",
-            subtitle="Guarda las preferencias y actualiza el motor de esta cuenta",
+            title="Guardar configuración",
+            subtitle="Aplica los cambios en caliente sobre el motor de sincronización",
         )
         btn_save = Gtk.Button(label="Guardar y aplicar")
         btn_save.add_css_class("suggested-action")
@@ -496,13 +684,14 @@ class GDriveWindow(Adw.ApplicationWindow):
         grp_cfg.add(row_save)
         page.add(grp_cfg)
 
-        grp_logs = Adw.PreferencesGroup(title="Registro en vivo de la cuenta seleccionada")
-        btn_copy_logs = Gtk.Button(label="Copiar registro")
+        grp_logs = Adw.PreferencesGroup(title="Registro técnico en vivo")
+        btn_copy_logs = Gtk.Button()
+        btn_copy_logs.set_child(Adw.ButtonContent(icon_name="edit-copy-symbolic", label="Copiar"))
         btn_copy_logs.connect("clicked", self._on_copy_logs)
         grp_logs.set_header_suffix(btn_copy_logs)
 
         scroller = Gtk.ScrolledWindow()
-        scroller.set_min_content_height(170)
+        scroller.set_min_content_height(180)
         scroller.set_has_frame(True)
         self.log_buffer = Gtk.TextBuffer()
         log_view = Gtk.TextView(buffer=self.log_buffer)
@@ -520,7 +709,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         return page
 
     # ------------------------------------------------------------------
-    # Sincronización de UI con la cuenta activa
+    # Sincronización reactiva de datos
     # ------------------------------------------------------------------
 
     def _active_slot(self) -> "AccountSlot":
@@ -549,25 +738,42 @@ class GDriveWindow(Adw.ApplicationWindow):
         for slot in self.app_ref.slots.values():
             acc = slot.account
             st = slot.engine.state
-            dot = "🟢" if st in (STATE_MOUNTED, STATE_SYNCING) else ("🔴" if st in (STATE_AUTH_REQUIRED, STATE_ERROR) else "⚪")
-            mark = " ✓" if acc.id == active_id else ""
             btn = Gtk.Button()
             btn.add_css_class("flat")
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            lbl_top = Gtk.Label(label=f"{dot} {acc.short_title}{mark}", xalign=0.0)
-            box.append(lbl_top)
-            if acc.email:
-                lbl_sub = Gtk.Label(label=acc.email, xalign=0.0)
-                lbl_sub.add_css_class("dim-label")
-                lbl_sub.add_css_class("caption")
-                box.append(lbl_sub)
-            btn.set_child(box)
+            btn.add_css_class("popover-account-btn")
+
+            row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row_box.append(_make_status_dot(st))
+
+            text_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            text_col.set_hexpand(True)
+            primary_txt = acc.email or acc.short_title
+            lbl_top = Gtk.Label(label=primary_txt, xalign=0.0)
+            text_col.append(lbl_top)
+
+            sub_txt = acc.mount_dir.replace(str(HOME), "~")
+            lbl_sub = Gtk.Label(label=sub_txt, xalign=0.0)
+            lbl_sub.add_css_class("dim-label")
+            lbl_sub.add_css_class("caption")
+            text_col.append(lbl_sub)
+            row_box.append(text_col)
+
+            if acc.id == active_id:
+                chk = Gtk.Image.new_from_icon_name("object-select-symbolic")
+                row_box.append(chk)
+
+            btn.set_child(row_box)
             btn.connect("clicked", lambda _b, aid=acc.id: self._on_switch_account_clicked(aid))
             self.account_popover_box.append(btn)
 
         self.account_popover_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        btn_add = Gtk.Button(label="➕ Añadir otra cuenta…")
+        btn_add = Gtk.Button()
         btn_add.add_css_class("flat")
+        btn_add.add_css_class("popover-account-btn")
+        add_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        add_box.append(Gtk.Image.new_from_icon_name("list-add-symbolic"))
+        add_box.append(Gtk.Label(label="Añadir otra cuenta…", xalign=0.0))
+        btn_add.set_child(add_box)
         btn_add.connect("clicked", self._on_popover_add_clicked)
         self.account_popover_box.append(btn_add)
 
@@ -588,25 +794,29 @@ class GDriveWindow(Adw.ApplicationWindow):
         cm = slot.cache_manager
         st = eng.state
 
-        self.lbl_header_account.set_label(acc.short_title)
+        # Actualizar chip superior
+        self.lbl_header_account.set_label(acc.email or acc.short_title)
+        for dcls in ("dot-ok", "dot-sync", "dot-warn", "dot-err"):
+            self.header_status_dot.remove_css_class(dcls)
+        self.header_status_dot.add_css_class(_dot_class_for_state(st))
         self._rebuild_header_account_popover()
 
-        # Banner de alerta (muestra si la cuenta activa o alguna otra requiere OAuth)
+        # Banner de alerta
         expired_slots = [s for s in self.app_ref.slots.values() if s.engine.state == STATE_AUTH_REQUIRED]
         if st == STATE_AUTH_REQUIRED:
             self.auth_banner.set_title(
-                f"La sesión de «{acc.display_title}» ha caducado. Reconecta tu cuenta para reanudar el acceso."
+                f"La sesión de {acc.email or acc.short_title} ha caducado. Reconecta tu cuenta para reanudar el acceso."
             )
             self.auth_banner.set_button_label("Reconectar ahora")
             self.auth_banner.set_revealed(True)
         elif st == STATE_AUTH_IN_PROGRESS:
             self.auth_banner.set_title("Completa el inicio de sesión de Google en tu navegador web…")
-            self.auth_banner.set_button_label("Abrir / Copiar enlace")
+            self.auth_banner.set_button_label("Abrir enlace")
             self.auth_banner.set_revealed(True)
         elif expired_slots:
             other = expired_slots[0].account
-            self.auth_banner.set_title(f"La cuenta «{other.display_title}» requiere reconexión OAuth.")
-            self.auth_banner.set_button_label("Ir a esa cuenta")
+            self.auth_banner.set_title(f"La cuenta {other.email or other.short_title} requiere reconexión OAuth.")
+            self.auth_banner.set_button_label("Cambiar a esa cuenta")
             self.auth_banner.set_revealed(True)
         elif st == STATE_ERROR and eng.error_message:
             self.auth_banner.set_title(eng.error_message)
@@ -615,66 +825,92 @@ class GDriveWindow(Adw.ApplicationWindow):
         else:
             self.auth_banner.set_revealed(False)
 
+        # Hero Card
+        self.lbl_hero_title.set_label(acc.email or acc.short_title)
+        short_mp = acc.mount_dir.replace(str(HOME), "~")
+        sub_parts = [short_mp]
+        if acc.display_name:
+            sub_parts.insert(0, acc.display_name)
+        self.lbl_hero_sub.set_label("  ·  ".join(sub_parts))
+
         for cls in ("pill-ok", "pill-sync", "pill-warn", "pill-err"):
             self.lbl_pill.remove_css_class(cls)
 
-        title_prefix = acc.display_title
         if st == STATE_MOUNTED:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Conectado"))
             self.lbl_pill.set_label("Sincronizado")
             self.lbl_pill.add_css_class("pill-ok")
-            self.btn_toggle_pause.set_label("Pausar")
+            self.btn_toggle_pause_content.set_icon_name("media-playback-pause-symbolic")
+            self.btn_toggle_pause_content.set_label("Pausar")
             self.btn_toggle_pause.set_sensitive(True)
         elif st == STATE_SYNCING:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Sincronizando…"))
             self.lbl_pill.set_label("Sincronizando")
             self.lbl_pill.add_css_class("pill-sync")
-            self.btn_toggle_pause.set_label("Pausar")
+            self.btn_toggle_pause_content.set_icon_name("media-playback-pause-symbolic")
+            self.btn_toggle_pause_content.set_label("Pausar")
             self.btn_toggle_pause.set_sensitive(True)
         elif st == STATE_PAUSED:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — En pausa"))
             self.lbl_pill.set_label("En pausa")
             self.lbl_pill.add_css_class("pill-warn")
-            self.btn_toggle_pause.set_label("Reanudar")
+            self.btn_toggle_pause_content.set_icon_name("media-playback-start-symbolic")
+            self.btn_toggle_pause_content.set_label("Reanudar")
             self.btn_toggle_pause.set_sensitive(True)
         elif st == STATE_STARTING:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Montando unidad…"))
             self.lbl_pill.set_label("Conectando")
             self.lbl_pill.add_css_class("pill-sync")
             self.btn_toggle_pause.set_sensitive(False)
         elif st == STATE_AUTH_REQUIRED:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Sesión caducada"))
-            self.lbl_pill.set_label("Desconectado")
+            self.lbl_pill.set_label("Sesión caducada")
             self.lbl_pill.add_css_class("pill-err")
-            self.btn_toggle_pause.set_label("Reconectar")
+            self.btn_toggle_pause_content.set_icon_name("dialog-password-symbolic")
+            self.btn_toggle_pause_content.set_label("Reconectar")
             self.btn_toggle_pause.set_sensitive(True)
         elif st == STATE_AUTH_IN_PROGRESS:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Autorizando…"))
             self.lbl_pill.set_label("Autorizando")
             self.lbl_pill.add_css_class("pill-sync")
             self.btn_toggle_pause.set_sensitive(False)
         else:
-            self.row_status.set_title(GLib.markup_escape_text(f"{title_prefix} — Unidad desmontada"))
-            self.lbl_pill.set_label("Detenido")
+            self.lbl_pill.set_label("Desmontado")
             self.lbl_pill.add_css_class("pill-warn")
-            self.btn_toggle_pause.set_label("Conectar")
+            self.btn_toggle_pause_content.set_icon_name("media-playback-start-symbolic")
+            self.btn_toggle_pause_content.set_label("Conectar")
             self.btn_toggle_pause.set_sensitive(True)
 
-        self.row_status.set_subtitle(GLib.markup_escape_text(acc.mount_dir))
-
-        speed = (eng.stats or {}).get("speed") or 0.0
+        # KPIs
+        speed = float((eng.stats or {}).get("speed") or 0.0)
         transferring = list((eng.stats or {}).get("transferring") or [])
         disk_cache = (eng.vfs_stats or {}).get("diskCache") or {}
         up_q = int(disk_cache.get("uploadsQueued", 0)) + int(disk_cache.get("uploadsInProgress", 0))
         hydrating_map = dict(cm.hydrating)
-
         active_total = len(transferring) + len(hydrating_map)
-        self.row_metrics.set_title(f"Velocidad actual: {format_speed(speed)}")
-        self.row_metrics.set_subtitle(f"{active_total} operaciones activas · {up_q} cambios pendientes de subir")
+
+        self.lbl_kpi_speed.set_label(format_speed(speed))
+        self.lbl_kpi_speed_sub.set_label(
+            f"{active_total} activa{'s' if active_total != 1 else ''} · {up_q} en cola"
+        )
+
+        q = eng.quota or {}
+        q_used = q.get("used")
+        q_tot = q.get("total")
+        if q_used is not None and q_tot:
+            q_frac = max(0.0, min(1.0, float(q_used) / float(q_tot)))
+            self.lbl_kpi_quota.set_label(format_bytes(q_used))
+            self.kpi_quota_bar.set_fraction(q_frac)
+            self.lbl_kpi_quota_sub.set_label(f"de {format_bytes(q_tot)} ({q_frac * 100:.1f}%)")
+        else:
+            self.lbl_kpi_quota.set_label("—")
+            self.kpi_quota_bar.set_fraction(0.0)
+            self.lbl_kpi_quota_sub.set_label("Sin datos de cuota")
+
+        c_used, c_files = cm.get_effective_cache_usage()
+        c_max = max(1, _parse_size_to_bytes(acc.vfs_cache_max_size))
+        c_frac = max(0.0, min(1.0, c_used / c_max))
+        self.lbl_kpi_cache.set_label(format_bytes(c_used))
+        self.kpi_cache_bar.set_fraction(c_frac)
+        self.lbl_kpi_cache_sub.set_label(f"{c_files} archivos · máx. {acc.vfs_cache_max_size}")
 
         self._rebuild_transfers_list(transferring, hydrating_map)
         self._rebuild_recent_list(eng.transferred)
-        self._refresh_offline_tab(slot)
+        self._refresh_offline_tab(slot, c_used, c_files, c_frac)
         self._refresh_accounts_tab(slot)
 
         log_text = "\n".join(eng.logs)
@@ -704,9 +940,10 @@ class GDriveWindow(Adw.ApplicationWindow):
             row = Adw.ActionRow(title=GLib.markup_escape_text(name), subtitle=" · ".join(sub_parts))
             row.add_prefix(Gtk.Image.new_from_icon_name("emblem-synchronizing-symbolic"))
             pb = Gtk.ProgressBar()
+            pb.add_css_class("smooth-bar")
             pb.set_fraction(max(0.0, min(1.0, pct / 100.0)))
             pb.set_valign(Gtk.Align.CENTER)
-            pb.set_size_request(110, -1)
+            pb.set_size_request(120, -1)
             row.add_suffix(pb)
             self.grp_transfers.add(row)
             self._dynamic_transfer_rows.append(row)
@@ -716,14 +953,15 @@ class GDriveWindow(Adw.ApplicationWindow):
             tot = max(1, int(h.get("total", 1)))
             frac = max(0.0, min(1.0, done / tot))
             row = Adw.ActionRow(
-                title=GLib.markup_escape_text(f"📌 Fijando: {os.path.basename(rel)}"),
-                subtitle=f"Descargando para uso sin conexión ({format_bytes(done)} / {format_bytes(tot)})",
+                title=GLib.markup_escape_text(f"Descarga offline: {os.path.basename(rel)}"),
+                subtitle=f"{format_bytes(done)} de {format_bytes(tot)}",
             )
-            row.add_prefix(Gtk.Image.new_from_icon_name("folder-download-symbolic"))
+            row.add_prefix(Gtk.Image.new_from_icon_name("view-pin-symbolic"))
             pb = Gtk.ProgressBar()
+            pb.add_css_class("smooth-bar")
             pb.set_fraction(frac)
             pb.set_valign(Gtk.Align.CENTER)
-            pb.set_size_request(110, -1)
+            pb.set_size_request(120, -1)
             row.add_suffix(pb)
             self.grp_transfers.add(row)
             self._dynamic_transfer_rows.append(row)
@@ -746,15 +984,15 @@ class GDriveWindow(Adw.ApplicationWindow):
             self.grp_recent.add(row)
             self._dynamic_recent_rows.append(row)
 
-    def _refresh_offline_tab(self, slot: "AccountSlot") -> None:
+    def _refresh_offline_tab(self, slot: "AccountSlot", used_b: int, files_cnt: int, frac: float) -> None:
         cm = slot.cache_manager
-        used_b, files_cnt = cm.get_effective_cache_usage()
-        max_b = max(1, _parse_size_to_bytes(slot.account.vfs_cache_max_size))
         self.row_cache_usage.set_title(
-            f"{format_bytes(used_b)} en disco de {slot.account.vfs_cache_max_size} máx."
+            f"{format_bytes(used_b)} utilizados de {slot.account.vfs_cache_max_size} máximos"
         )
-        self.row_cache_usage.set_subtitle(f"{files_cnt} archivos en caché local ({slot.account.short_title})")
-        self.cache_bar.set_value(max(0.0, min(1.0, used_b / max_b)))
+        self.row_cache_usage.set_subtitle(
+            f"{files_cnt} archivos almacenados en caché local ({slot.account.email or slot.account.short_title})"
+        )
+        self.cache_bar.set_fraction(frac)
 
         for w in self._dynamic_pin_rows:
             self.grp_pins.remove(w)
@@ -767,9 +1005,9 @@ class GDriveWindow(Adw.ApplicationWindow):
             hydrated = bool(meta.get("hydrated"))
             in_prog = rel in cm.hydrating
             st_txt = (
-                "⏳ Descargando copia local…"
+                "Descargando copia local…"
                 if in_prog
-                else ("📌 Disponible sin conexión" if hydrated else "En cola sin conexión")
+                else ("Disponible sin conexión" if hydrated else "En cola de descarga")
             )
             row = Adw.ActionRow(
                 title=GLib.markup_escape_text(os.path.basename(rel) or rel),
@@ -778,7 +1016,10 @@ class GDriveWindow(Adw.ApplicationWindow):
             icon_name = "folder-symbolic" if is_dir else "text-x-generic-symbolic"
             row.add_prefix(Gtk.Image.new_from_icon_name(icon_name))
 
-            btn_evict = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Liberar espacio local")
+            btn_evict = Gtk.Button(
+                icon_name="user-trash-symbolic",
+                tooltip_text="Liberar espacio local (dejar solo en la nube)",
+            )
             btn_evict.add_css_class("flat")
             btn_evict.set_valign(Gtk.Align.CENTER)
             btn_evict.connect("clicked", lambda _b, r=rel, aid=slot.account.id: self._on_evict_single_pin(aid, r))
@@ -788,7 +1029,6 @@ class GDriveWindow(Adw.ApplicationWindow):
             self._dynamic_pin_rows.append(row)
 
     def _refresh_accounts_tab(self, active_slot: "AccountSlot") -> None:
-        # 1. Lista de todas las cuentas vinculadas
         for w in self._dynamic_account_rows:
             self.grp_accounts_list.remove(w)
         self._dynamic_account_rows.clear()
@@ -802,40 +1042,47 @@ class GDriveWindow(Adw.ApplicationWindow):
                 if q.get("used") is not None and q.get("total")
                 else "Cuota pendiente"
             )
-            sub = f"{a.mount_dir}  ·  {q_str}"
-            title = a.display_title + ("  —  Activa en panel" if a.id == active_slot.account.id else "")
+            short_mp = a.mount_dir.replace(str(HOME), "~")
             row = Adw.ActionRow(
-                title=GLib.markup_escape_text(title),
-                subtitle=GLib.markup_escape_text(sub),
+                title=GLib.markup_escape_text(a.email or a.short_title),
+                subtitle=GLib.markup_escape_text(f"{short_mp}  ·  {q_str}"),
             )
-            row.add_prefix(Gtk.Image.new_from_icon_name("io.github.maec.GoogleDriveLinux"))
+            row.add_prefix(_make_status_dot(s.engine.state))
 
-            if a.id != active_slot.account.id:
-                btn_sel = Gtk.Button(label="Seleccionar")
+            if a.id == active_slot.account.id:
+                active_lbl = Gtk.Label(label="Seleccionada")
+                active_lbl.set_valign(Gtk.Align.CENTER)
+                active_lbl.add_css_class("status-pill")
+                active_lbl.add_css_class("pill-sync")
+                row.add_suffix(active_lbl)
+            else:
+                btn_sel = Gtk.Button(label="Ver")
                 btn_sel.set_valign(Gtk.Align.CENTER)
                 btn_sel.connect("clicked", lambda _b, aid=a.id: self._on_switch_account_clicked(aid))
                 row.add_suffix(btn_sel)
 
-            btn_dir = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Abrir carpeta")
+            btn_dir = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Abrir carpeta en Nautilus")
             btn_dir.add_css_class("flat")
             btn_dir.set_valign(Gtk.Align.CENTER)
             btn_dir.connect("clicked", lambda _b, aid=a.id: self.app_ref.open_mount_folder(aid))
             row.add_suffix(btn_dir)
 
             if total_accounts > 1 and a.id != "gdrive":
-                btn_rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Desvincular esta cuenta")
+                btn_rm = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Desvincular cuenta")
                 btn_rm.add_css_class("flat")
                 btn_rm.set_valign(Gtk.Align.CENTER)
-                btn_rm.connect("clicked", lambda _b, aid=a.id, t=a.display_title: self._confirm_remove_account(aid, t))
+                btn_rm.connect(
+                    "clicked",
+                    lambda _b, aid=a.id, t=(a.email or a.short_title): self._confirm_remove_account(aid, t),
+                )
                 row.add_suffix(btn_rm)
 
             self.grp_accounts_list.add(row)
             self._dynamic_account_rows.append(row)
 
-        # 2. Cuota y token de la cuenta activa
         eng = active_slot.engine
         acc = active_slot.account
-        self.grp_quota.set_title(f"Almacenamiento — {acc.display_title}")
+        self.grp_quota.set_title(f"Almacenamiento — {acc.email or acc.short_title}")
 
         q = eng.quota or {}
         used = q.get("used")
@@ -845,20 +1092,20 @@ class GDriveWindow(Adw.ApplicationWindow):
         if used is not None and total:
             pct = (float(used) / float(total)) * 100.0
             self.row_quota.set_title(f"{format_bytes(used)} usados de {format_bytes(total)} ({pct:.1f}%)")
-            sub = f"Libre: {format_bytes(free)}"
+            sub = f"Disponible: {format_bytes(free)}"
             if trashed is not None:
-                sub += f"  ·  En papelera: {format_bytes(trashed)}"
+                sub += f"  ·  Papelera: {format_bytes(trashed)}"
             self.row_quota.set_subtitle(sub)
-            self.quota_bar.set_value(max(0.0, min(1.0, float(used) / float(total))))
+            self.quota_bar.set_fraction(max(0.0, min(1.0, float(used) / float(total))))
         else:
-            self.row_quota.set_title("Cuota no disponible aún")
-            self.row_quota.set_subtitle("Se actualiza automáticamente al conectar la cuenta")
-            self.quota_bar.set_value(0.0)
+            self.row_quota.set_title("Cuota no disponible")
+            self.row_quota.set_subtitle("Se consulta automáticamente al conectar con Google Drive")
+            self.quota_bar.set_fraction(0.0)
 
-        self.row_remote.set_title(GLib.markup_escape_text(f"Remoto rclone: [{acc.remote_name}]"))
+        self.row_remote.set_title(GLib.markup_escape_text(f"Sección rclone: [{acc.remote_name}]"))
         self.row_remote.set_subtitle(
             GLib.markup_escape_text(
-                f"{acc.display_name} <{acc.email}>" if acc.email else self.app_ref.settings.rclone_config
+                f"{acc.display_name} ({acc.email})" if acc.email else self.app_ref.settings.rclone_config
             )
         )
 
@@ -877,22 +1124,22 @@ class GDriveWindow(Adw.ApplicationWindow):
             self.row_token_meta.set_subtitle(f"{client_note} · Requiere nueva autorización")
         elif in_oauth:
             self.row_token_meta.set_title("Esperando confirmación OAuth en tu navegador…")
-            self.row_token_meta.set_subtitle(eng.auth_url or "Iniciando servidor local en 127.0.0.1…")
+            self.row_token_meta.set_subtitle(eng.auth_url or "Servidor local activo en 127.0.0.1")
         else:
             exp = (tok.get("expiry") or "")[:19].replace("T", " ")
             self.row_token_meta.set_title(f"Credenciales activas · {client_note}")
-            self.row_token_meta.set_subtitle(f"Renovación automática activa (expira access_token: {exp or 'auto'})")
+            self.row_token_meta.set_subtitle(f"Renovación automática activa (última validez: {exp or 'auto'})")
 
     # ------------------------------------------------------------------
-    # Acciones de interfaz
+    # Manejadores de acciones
     # ------------------------------------------------------------------
 
     def _confirm_remove_account(self, account_id: str, title: str) -> None:
         dlg = Adw.AlertDialog.new(
-            f"¿Desvincular «{title}»?",
+            f"¿Desvincular {title}?",
             (
                 "Se desmontará su carpeta local y se eliminará la credencial de este equipo. "
-                "Tus archivos en la nube de Google Drive no sufrirán ningún cambio."
+                "Tus archivos en Google Drive permanecerán intactos."
             ),
         )
         dlg.add_response("cancel", "Cancelar")
@@ -949,7 +1196,7 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _on_refresh_clicked(self) -> None:
         slot = self._active_slot()
         self.app_ref.refresh_remote(slot.account.id)
-        self.show_toast(f"Refrescando cambios de {slot.account.short_title}…")
+        self.show_toast(f"Buscando cambios en {slot.account.email or slot.account.short_title}…")
 
     def _on_clear_cache_clicked(self, _btn: Gtk.Button) -> None:
         slot = self._active_slot()
@@ -974,7 +1221,7 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _pick_to_pin(self, folder: bool) -> None:
         slot = self._active_slot()
         dlg = Gtk.FileDialog()
-        dlg.set_title("Seleccionar carpeta para uso sin conexión" if folder else "Seleccionar archivo para uso sin conexión")
+        dlg.set_title("Seleccionar carpeta sin conexión" if folder else "Seleccionar archivo sin conexión")
         if os.path.isdir(slot.account.mount_dir):
             dlg.set_initial_folder(Gio.File.new_for_path(slot.account.mount_dir))
 
@@ -1002,10 +1249,10 @@ class GDriveWindow(Adw.ApplicationWindow):
     def _pin_selected_path(self, path: str) -> None:
         slot = self.app_ref.find_slot_for_path(path)
         if not slot:
-            self.show_toast("Selecciona un archivo o carpeta dentro de alguna unidad de Google Drive")
+            self.show_toast("Selecciona una ruta dentro de alguna carpeta de Google Drive")
             return
         slot.cache_manager.pin_paths([path])
-        self.show_toast(f"Fijado sin conexión en {slot.account.short_title}: {os.path.basename(path)}")
+        self.show_toast(f"Fijado sin conexión: {os.path.basename(path)}")
 
     def _on_save_settings(self, _btn: Gtk.Button) -> None:
         if self._updating_controls:
@@ -1025,13 +1272,13 @@ class GDriveWindow(Adw.ApplicationWindow):
         if slot.engine.state in (STATE_MOUNTED, STATE_SYNCING):
             if need_remount:
                 slot.engine.restart_mount()
-                self.show_toast(f"Ajustes guardados y unidad «{acc.short_title}» remontada")
+                self.show_toast(f"Ajustes guardados y unidad {acc.short_title} remontada")
                 return
             try:
                 slot.engine.rc_call("core/bwlimit", {"rate": new_bw or "off"})
             except Exception:
                 pass
-        self.show_toast("Ajustes guardados correctamente")
+        self.show_toast("Ajustes guardados")
 
     def _on_copy_logs(self, _btn: Gtk.Button) -> None:
         txt = "\n".join(self._active_slot().engine.logs)

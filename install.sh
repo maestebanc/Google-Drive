@@ -34,7 +34,7 @@ fi
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 
 # Lanzador de escritorio GNOME
-cp -f "$REPO_DIR/data/gdrive-desktop.desktop" "$APPS_DIR/io.github.maec.GoogleDriveLinux.desktop"
+sed "s|@HOME@|$HOME|g" "$REPO_DIR/data/gdrive-desktop.desktop" > "$APPS_DIR/io.github.maec.GoogleDriveLinux.desktop"
 update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
 # Extensión de Nautilus

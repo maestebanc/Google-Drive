@@ -3,7 +3,7 @@ Type=Application
 Name=Google Drive
 GenericName=Cliente multicuenta de Google Drive para Linux
 Comment=Unidades virtuales, caché sin conexión y panel multicuenta de Google Drive
-Exec=/home/maec/.local/bin/gdrive-desktop
+Exec=@HOME@/.local/bin/gdrive-desktop
 Icon=io.github.maec.GoogleDriveLinux
 Terminal=false
 Categories=Network;FileTransfer;Utility;GTK;GNOME;
@@ -14,12 +14,12 @@ Actions=OpenFolder;AddAccount;Reconnect;
 
 [Desktop Action OpenFolder]
 Name=Abrir carpeta Google Drive
-Exec=xdg-open "/home/maec/Google Drive"
+Exec=xdg-open "@HOME@/Google Drive"
 
 [Desktop Action AddAccount]
 Name=Añadir otra cuenta de Google
-Exec=/home/maec/.local/bin/gdrive-desktop --add-account
+Exec=@HOME@/.local/bin/gdrive-desktop --add-account
 
 [Desktop Action Reconnect]
 Name=Reconectar cuenta activa
-Exec=/home/maec/.local/bin/gdrive-desktop --reconnect
+Exec=@HOME@/.local/bin/gdrive-desktop --reconnect

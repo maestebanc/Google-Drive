@@ -6,7 +6,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/home/maec/.local/bin/gdrive-desktop --daemon
+ExecStart=%h/.local/bin/gdrive-desktop --daemon
 ExecStopPost=-/usr/bin/fusermount3 -uz "%h/Google Drive"
 Restart=on-failure
 RestartSec=5

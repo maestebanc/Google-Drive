@@ -114,7 +114,11 @@ APP_CSS = """
     padding: 8px 10px;
 }
 .header-account-chip {
-    padding: 0 4px;
+    padding: 2px 8px;
+}
+.nav-bar-strip {
+    padding: 4px 12px 8px 12px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 .log-view {
     font-family: monospace;
@@ -322,12 +326,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         header = Adw.HeaderBar()
         self.view_stack = Adw.ViewStack()
 
-        switcher = Adw.ViewSwitcher()
-        switcher.set_stack(self.view_stack)
-        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
-        header.set_title_widget(switcher)
-
-        # Selector de cuenta en la cabecera con punto LED CSS y sin emojis
+        # Selector de cuenta centrado en la HeaderBar principal (espacio amplio y equilibrado)
         self.account_popover = Gtk.Popover()
         self.account_popover.set_has_arrow(True)
         self.account_popover_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -344,28 +343,40 @@ class GDriveWindow(Adw.ApplicationWindow):
         self.header_status_dot = _make_status_dot(STATE_MOUNTED)
         chip.append(self.header_status_dot)
         self.lbl_header_account = Gtk.Label(label="Principal")
-        self.lbl_header_account.set_max_width_chars(22)
+        self.lbl_header_account.set_max_width_chars(38)
         self.lbl_header_account.set_ellipsize(Pango.EllipsizeMode.END)
         chip.append(self.lbl_header_account)
         chip.append(Gtk.Image.new_from_icon_name("pan-down-symbolic"))
         self.account_menu_btn.set_child(chip)
-        header.pack_start(self.account_menu_btn)
-
-        btn_refresh = Gtk.Button(
-            icon_name="view-refresh-symbolic",
-            tooltip_text="Forzar búsqueda de cambios remotos",
-        )
-        btn_refresh.connect("clicked", lambda _b: self._on_refresh_clicked())
-        header.pack_end(btn_refresh)
+        header.set_title_widget(self.account_menu_btn)
 
         btn_add_top = Gtk.Button(
             icon_name="list-add-symbolic",
             tooltip_text="Añadir otra cuenta de Google Drive",
         )
         btn_add_top.connect("clicked", lambda _b: self.open_add_account_dialog())
-        header.pack_end(btn_add_top)
+        header.pack_start(btn_add_top)
+
+        btn_refresh = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            tooltip_text="Forzar búsqueda de cambios remotos",
+        )
+        btn_refresh.connect("clicked", lambda _b: self._on_refresh_clicked())
+        header.pack_start(btn_refresh)
 
         toolbar_view.add_top_bar(header)
+
+        # Segunda barra superior dedicada a las 4 pestañas a ancho completo (0 recortes)
+        nav_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        nav_strip.set_halign(Gtk.Align.FILL)
+        nav_strip.add_css_class("nav-bar-strip")
+        switcher = Adw.ViewSwitcher()
+        switcher.set_stack(self.view_stack)
+        switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        switcher.set_hexpand(True)
+        switcher.set_halign(Gtk.Align.CENTER)
+        nav_strip.append(switcher)
+        toolbar_view.add_top_bar(nav_strip)
 
         self.auth_banner = Adw.Banner()
         self.auth_banner.set_revealed(False)
@@ -434,7 +445,7 @@ class GDriveWindow(Adw.ApplicationWindow):
         actions_bar.append(btn_folder)
 
         btn_web = Gtk.Button()
-        btn_web.set_child(Adw.ButtonContent(icon_name="external-link-symbolic", label="Drive Web"))
+        btn_web.set_child(Adw.ButtonContent(icon_name="globe-symbolic", label="Drive Web"))
         btn_web.connect("clicked", lambda _b: self.app_ref.open_uri("https://drive.google.com/drive/my-drive"))
         actions_bar.append(btn_web)
 
